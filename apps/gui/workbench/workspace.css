@@ -1,0 +1,30 @@
+.monaco-workbench .part.titlebar .window-appicon {background:none!important;width:38px!important}
+.monaco-workbench .part.titlebar .window-appicon::before {
+  content:"G/";font:800 18px/32px "Segoe UI";color:var(--vscode-activityBar-foreground);
+}
+.monaco-workbench .action-item:has(> .codicon-extensions),
+.monaco-workbench .action-item:has(> .codicon-debug-alt),
+.monaco-workbench .action-item:has(> .codicon-beaker),
+.monaco-workbench .action-item:has(> .codicon-accounts),
+.monaco-workbench .action-item:has(> .codicon-copilot) {display:none!important}
+.monaco-workbench .part.editor .tabs-container > .tab {font-family:"Segoe UI",sans-serif;font-weight:500}
+.monaco-workbench .part.sidebar .monaco-list-row {border-radius:5px}
+.monaco-workbench .action-item:has(> .codicon-extensions-view-icon),
+.monaco-workbench .action-item:has(> .codicon-run-view-icon),
+.monaco-workbench .action-item:has(> .codicon-testing-view-icon) {display:none!important}
+.monaco-workbench .editor-group-watermark .letterpress {
+  display:grid;place-items:center;background-image:none!important;
+  font:700 36px "Segoe UI",sans-serif;letter-spacing:-1.7px;
+  color:var(--vscode-editor-foreground);opacity:.65;
+}
+.monaco-workbench .editor-group-watermark .letterpress::before {content:"GlesCode"}
+.monaco-workbench .part.titlebar .window-appicon {text-align:center}
+.monaco-workbench .part.sidebar .composite-bar .action-item:has(> :is(.codicon-explorer-view-icon,.codicon-search-view-icon,.codicon-source-control-view-icon)) {
+  width:54px!important;
+}
+.monaco-workbench .part.sidebar .composite-bar .action-label:is(.codicon-explorer-view-icon,.codicon-search-view-icon,.codicon-source-control-view-icon)::before {
+  font:600 13px "Microsoft YaHei UI",sans-serif!important;
+}
+.monaco-workbench .part.sidebar .composite-bar .codicon-explorer-view-icon::before {content:"文件"!important}
+.monaco-workbench .part.sidebar .composite-bar .codicon-search-view-icon::before {content:"搜索"!important}
+.monaco-workbench .part.sidebar .composite-bar .codicon-source-control-view-icon::before {content:"Git"!important}
