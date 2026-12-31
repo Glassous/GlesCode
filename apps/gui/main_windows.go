@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
+	_ "embed"
 	"fmt"
 	"io"
 	"net/url"
@@ -17,6 +18,9 @@ import (
 	"github.com/egoist/mygo"
 	"golang.org/x/sys/windows"
 )
+
+//go:embed icon.png
+var windowIcon []byte
 
 // Only integration-test builds capture the disposable fixture window.
 var smoke string
@@ -53,6 +57,7 @@ func main() {
 		}
 		job = handle
 		w := mygo.NewWindow(mygo.WindowOptions{Width: 1280, Height: 820, Title: filepath.Base(folder) + " — GlesCode", URL: address, Page: mygo.PageOptions{Untrusted: true}})
+		_ = w.SetIcon(windowIcon)
 		origin, _ := url.Parse(address)
 		w.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
 			u, err := url.Parse(e.URL)

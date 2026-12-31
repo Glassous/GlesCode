@@ -21,7 +21,7 @@ python -m pip install playwright
 python -X utf8 apps/gui/tests/smoke.py
 ```
 
-[smoke.py](../apps/gui/tests/smoke.py) 使用本机 Edge、英文命令名和默认 PowerShell。它创建临时仓库并在仓库内配置测试身份。检查 SAVE、DIFF、PTY、STAGE 和 COMMIT 五项结果以及进程退出码。此测试不经过 MyGo 窗口。
+[smoke.py](../apps/gui/tests/smoke.py) 使用本机 Edge、简体中文命令名和默认 PowerShell。它创建临时仓库并在仓库内配置测试身份。脚本会点击标题栏和空白工作区入口，在未保存时模拟深浅主题切换。检查 HOME、SAVE、DIFF、PTY、STAGE 和 COMMIT 六项结果以及进程退出码。此测试不经过 MyGo 窗口。
 
 手动验证时，在样例仓库中保留一处未保存修改，切换左栏和系统主题，检查焦点、光标、内容及终端配色。确认用户扩展商店不可用，内置 Git 仍可展示提交历史。以下命令应返回非零退出码并提示已禁用安装。
 

@@ -2,7 +2,7 @@
 
 GlesCode 是面向 Windows 的轻量代码编辑器，适合在本地项目中审查变更、微调代码、运行命令并提交 Git。当前版本为 **0.1.0 架构预览版**，支持 Windows x64。
 
-文件、搜索和 Git 共用左栏，中央标签页用于编辑和查看 Diff，底部集成终端。深浅主题默认跟随系统。GlesCode 独立运行，无需安装 Electron、Node.js 或 Codex。
+文件、搜索和 Git 共用左栏，中央标签页用于编辑和查看 Diff，底部集成终端。界面默认使用简体中文，深浅主题跟随系统。GlesCode 独立运行，无需安装 Electron、Node.js 或 Codex。
 
 ## 仓库结构
 
@@ -30,7 +30,9 @@ GlesCode 是面向 Windows 的轻量代码编辑器，适合在本地项目中�
 | 打开或收起终端 | Ctrl+反引号 |
 | 打开命令面板 | Ctrl+Shift+P |
 
-如果项目处于 Restricted Mode，仅对你信任的目录选择 **Manage → Trust**。关闭窗口前请保存修改，退出会结束本次启动的服务和终端进程。
+空白编辑区可直接跳转文件、搜索项目、查看 Git 更改或打开终端。标题栏右侧可以切换侧栏、终端和命令面板。
+
+如果项目处于受限模式，仅对你信任的目录选择 **管理 → 信任**。关闭窗口前请保存修改，退出会结束本次启动的服务和终端进程。
 
 ## 从源码构建
 
@@ -47,13 +49,13 @@ GlesCode 是面向 Windows 的轻量代码编辑器，适合在本地项目中�
 
 MyGo 负责 Windows 窗口和进程管理，WebView2 展示 Code OSS Web 工作台，随包 Node.js 提供文件访问、内置 Git 和终端服务。详见[架构说明](.agents/architecture.md)和[开发导航](.agents/README.md)。
 
-运行 `go -C apps/gui vet ./...` 检查 Go 代码。构建后，安装 Python Playwright 并使用本机 Edge 运行 `python -X utf8 apps/gui/tests/smoke.py`，在临时仓库中验证保存、Diff、终端、暂存和提交。桌面窗口和安装程序另见[验证清单](.agents/verification.md)。
+运行 `go -C apps/gui vet ./...` 检查 Go 代码。构建后，安装 Python Playwright 并使用本机 Edge 运行 `python -X utf8 apps/gui/tests/smoke.py`，在临时仓库中验证中文导航、主题切换、保存、Diff、终端、暂存和提交。桌面窗口和安装程序另见[验证清单](.agents/verification.md)。
 
 ## 预览版限制
 
 - 当前支持本地盘符目录。每次启动使用随机本机端口，工作区信任状态、偏好和标签页可能无法跨启动保留。服务数据位于 `%LOCALAPPDATA%\GlesCode\server`。
-- 保留必要的内置组件，禁用用户扩展安装。部分上游菜单仍为英文，扩展限制尚未覆盖全部加载途径。
-- 安装包未签名。远程认证、推拉、冲突合并、多窗口、异常退出恢复、主题切换和安装卸载流程尚未全面验证。
+- 保留必要的内置组件，禁用用户扩展安装。未匹配的上游消息、部分安装错误提示和外部工具输出可能使用英文，扩展限制尚未覆盖全部加载途径。
+- 安装包未签名。远程认证、推拉、冲突合并、多窗口、异常退出恢复、安装卸载流程尚未全面验证。
 
 ## 许可证
 

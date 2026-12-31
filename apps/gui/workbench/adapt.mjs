@@ -1,9 +1,16 @@
+import { localize, localizeWeb } from './localize.mjs';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../../../dist/runtime/', import.meta.url));
 const ui = 'out/vs/code/browser/workbench/workbench';
 const read = f => fs.readFileSync(root+f,'utf8');
 const write = (f,s) => fs.writeFileSync(root+f,s);
+localize(root, read, write);
+write(ui+'.html', read(ui+'.html')
+  .replace('<html>', '<html lang="zh-CN">')
+  .replace(/<script type="module" src="{{WORKBENCH_NLS_URL}}"><\/script>/, '')
+  .replace('The editor failed to load','编辑器加载失败')
+  .replace(/<p>A proxy,.*?<\/p>/,'<p>请检查本地服务与网络代理，然后重新打开 GlesCode。</p>'));
 const product = JSON.parse(read('product.json'));
 delete product.extensionsGallery;
 
@@ -25,6 +32,11 @@ for(const file of ['out/server-main.js',ui+'.js']){
  patch(/async install\([^)]*\)\{(?=this.logService.trace\("ExtensionManagementService#install)/g,'throw new Error("VSIX disabled");');
  code=code.replaceAll('extensionsGallery:{serviceUrl:', 'unusedGallery:{serviceUrl:');
  if(file===ui+'.js'){
+  code=localizeWeb(code);
+  const mounted = 'e=t,mq.complete(t)';
+  if(code.split(mounted).length!==2) throw Error('无法定位工作台启动入口');
+  const mount=fs.readFileSync(new URL('./shell.js',import.meta.url),'utf8');
+  code=code.replace(mounted,()=>mounted+';('+mount+')(t.commands)');
   // REH ships executable built-ins for the Node host, not browser workers.
   patch(/this\.builtinExtensionsPromises=c\./g,'filter(x=>!x.packageJSON.main&&!x.packageJSON.browser).');
   const key='let e=JSON.parse(o),t=NTs("vscode-secret-key-path")';

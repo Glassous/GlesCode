@@ -11,6 +11,15 @@ function configure(options) {
     'editorGroupHeader.tabsBackground':rail, 'tab.activeBackground':paper,
     'tab.activeBorderTop':accent, 'tab.inactiveBackground':rail,
     'titleBar.activeBackground':rail, 'sideBar.border':line, 'panel.border':line,
+    'sideBarSectionHeader.background':rail, 'sideBarSectionHeader.border':line,
+    'sideBarTitle.foreground':text,'panelTitle.activeBorder':accent,
+    'list.hoverBackground':selected,'list.inactiveSelectionBackground':selected,
+    'titleBar.inactiveBackground':rail,'titleBar.activeForeground':text,
+    'titleBar.inactiveForeground':text,'titleBar.border':line,
+    'banner.background':selected,'banner.foreground':text,'banner.iconForeground':accent,
+    'button.background':accent, 'button.foreground':paper,
+    'button.hoverBackground':accent+'d8','badge.background':accent,'badge.foreground':paper,
+    'statusBar.border':line, 'statusBar.noFolderBackground':rail,
     'statusBar.background':rail, 'statusBar.foreground':text,
     'terminal.background':paper, 'panel.background':paper
   });
@@ -23,6 +32,8 @@ function configure(options) {
       '[Dark Modern]':palette('#15181E','#1D2129','#DFE6ED','#71DFCD','#303743','#27343A'),
       '[Light Modern]':palette('#FAF9F6','#F0EFEA','#233043','#1758A8','#DDDCD8','#DDE8F7')
     },
+    'window.commandCenter':true, 'workbench.tree.indent':14,
+    'workbench.tree.renderIndentGuides':'onHover', 'terminal.integrated.fontSize':14,
     'editor.minimap.enabled':false,'editor.fontSize':15,'editor.lineHeight':24,
     'editor.fontFamily':"Consolas, 'Microsoft YaHei UI', monospace",
     'extensions.ignoreRecommendations':true,'extensions.autoCheckUpdates':false,
