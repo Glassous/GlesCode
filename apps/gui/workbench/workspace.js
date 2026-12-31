@@ -42,6 +42,10 @@ function configure(options) {
     'editor.fontFamily':"Consolas, 'Microsoft YaHei UI', monospace",
     'extensions.ignoreRecommendations':false,'extensions.autoCheckUpdates':true,
     'extensions.autoUpdate':false,'chat.disableAIFeatures':true,
+    'security.workspace.trust.enabled':true,
+    'security.workspace.trust.startupPrompt':'always',
+    'security.workspace.trust.banner':'untilDismissed',
+    'security.workspace.trust.untrustedFiles':'prompt',
     'telemetry.telemetryLevel':'off','update.mode':'none','diffEditor.renderSideBySide':true,
     'remote.extensionKind':__GLES_REMOTE_KIND_MAP__
   };

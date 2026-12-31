@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	_ "embed"
 	"fmt"
@@ -29,9 +30,62 @@ var smoke string
 // appVersion 由构建脚本通过 -ldflags -X 注入。
 var appVersion = "0.1.0"
 
+type glesService struct {
+	origin string
+	token  string
+}
+
+func (s *glesService) OpenFolder(ctx context.Context) error {
+	w := mygo.CallerWindow(ctx)
+	p := mygo.CallerPage(ctx)
+	if w == nil || p == nil || s.origin == "" {
+		return nil
+	}
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:    w,
+		Directory: true,
+		Title:     "GlesCode · 打开项目文件夹",
+	})
+	if err != nil || len(paths) == 0 {
+		return err
+	}
+	folder, err := filepath.Abs(paths[0])
+	if err != nil {
+		return err
+	}
+	w.SetTitle(filepath.Base(folder) + " — GlesCode")
+	target := s.origin + "/?tkn=" + s.token + "&folder=" + url.QueryEscape("/"+filepath.ToSlash(folder))
+	return p.LoadURL(target)
+}
+
+func (s *glesService) OpenFile(ctx context.Context) error {
+	w := mygo.CallerWindow(ctx)
+	p := mygo.CallerPage(ctx)
+	if w == nil || p == nil || s.origin == "" {
+		return nil
+	}
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent: w,
+		Title:  "GlesCode · 打开文件",
+	})
+	if err != nil || len(paths) == 0 {
+		return err
+	}
+	filePath, err := filepath.Abs(paths[0])
+	if err != nil {
+		return err
+	}
+	folder := filepath.Dir(filePath)
+	w.SetTitle(filepath.Base(folder) + " — GlesCode")
+	target := s.origin + "/?tkn=" + s.token + "&folder=" + url.QueryEscape("/"+filepath.ToSlash(folder)) + "&glesopen=" + url.QueryEscape(filepath.ToSlash(filePath))
+	return p.LoadURL(target)
+}
+
 func main() {
 	_ = appVersion
 	mygo.App.SetName("GlesCode")
+	svc := &glesService{}
+	mygo.BindAs("Gles", svc)
 	var job windows.Handle
 	mygo.App.WhenReady(func() {
 		arg := ""
@@ -43,18 +97,7 @@ func main() {
 		}
 		folder := ""
 		openFile := ""
-		if arg == "" {
-			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Directory: true, Title: "GlesCode · 打开项目文件夹"})
-			if err != nil {
-				fail(err)
-				return
-			}
-			if len(paths) == 0 {
-				mygo.App.Quit()
-				return
-			}
-			folder = paths[0]
-		} else {
+		if arg != "" {
 			abs, err := filepath.Abs(arg)
 			if err != nil {
 				fail(err)
@@ -71,18 +114,24 @@ func main() {
 				folder = filepath.Dir(abs)
 				openFile = filepath.ToSlash(abs)
 			}
+			folder, _ = filepath.Abs(folder)
 		}
-		folder, _ = filepath.Abs(folder)
-		address, handle, err := start(folder, openFile)
+		address, token, handle, err := start(folder, openFile)
 		if err != nil {
 			fail(err)
 			return
 		}
 		job = handle
 		origin, _ := url.Parse(address)
+		svc.origin = origin.Scheme + "://" + origin.Host
+		svc.token = token
+		title := "GlesCode"
+		if folder != "" {
+			title = filepath.Base(folder) + " — GlesCode"
+		}
 		w := mygo.NewWindow(mygo.WindowOptions{
 			Width: 1280, Height: 820, MinWidth: 960, MinHeight: 600,
-			Title:           filepath.Base(folder) + " — GlesCode",
+			Title:           title,
 			TitleBarStyle:   mygo.TitleBarHidden,
 			TitleBarHeight:  35,
 			BackgroundColor: "light-dark(#F0EFEA, #1D2129)",
@@ -128,10 +177,10 @@ func fail(err error) { alert(err); mygo.App.Quit() }
 
 var listenRE = regexp.MustCompile(`Extension host agent listening on ([0-9]+)`)
 
-func start(folder, openFile string) (string, windows.Handle, error) {
+func start(folder, openFile string) (string, string, windows.Handle, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
 	root := filepath.Join(filepath.Dir(exe), "runtime")
 	data := filepath.Join(os.Getenv("LOCALAPPDATA"), "GlesCode", "server")
@@ -139,11 +188,11 @@ func start(folder, openFile string) (string, windows.Handle, error) {
 		data, _ = filepath.Abs(".cache/smoke")
 	}
 	if err = os.MkdirAll(data, 0700); err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
 	ok := false
 	defer func() {
@@ -154,7 +203,7 @@ func start(folder, openFile string) (string, windows.Handle, error) {
 	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
 	token := rand.Text()
 	cmd := exec.Command(filepath.Join(root, "node.exe"), "out/server-main.js", "--host", "127.0.0.1", "--port", "0", "--connection-token", token, "--server-data-dir", data, "--telemetry-level", "off")
@@ -162,11 +211,11 @@ func start(folder, openFile string) (string, windows.Handle, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
 	cmd.Stderr = cmd.Stdout
 	if err = cmd.Start(); err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
 	if err == nil {
@@ -176,7 +225,7 @@ func start(folder, openFile string) (string, windows.Handle, error) {
 	if err != nil {
 		cmd.Process.Kill()
 		cmd.Wait()
-		return "", 0, err
+		return "", "", 0, err
 	}
 	ready := make(chan string, 1)
 	go func() {
@@ -194,15 +243,18 @@ func start(folder, openFile string) (string, windows.Handle, error) {
 	select {
 	case port := <-ready:
 		if port == "" {
-			return "", 0, fmt.Errorf("Code OSS 服务启动失败，请检查安装文件")
+			return "", "", 0, fmt.Errorf("Code OSS 服务启动失败，请检查安装文件")
 		}
 		ok = true
-		u := "http://127.0.0.1:" + port + "/?tkn=" + token + "&folder=" + url.QueryEscape("/"+filepath.ToSlash(folder))
+		u := "http://127.0.0.1:" + port + "/?tkn=" + token
+		if folder != "" {
+			u += "&folder=" + url.QueryEscape("/"+filepath.ToSlash(folder))
+		}
 		if openFile != "" {
 			u += "&glesopen=" + url.QueryEscape(openFile)
 		}
-		return u, job, nil
+		return u, token, job, nil
 	case <-time.After(25 * time.Second):
-		return "", 0, fmt.Errorf("Code OSS 服务启动超时")
+		return "", "", 0, fmt.Errorf("Code OSS 服务启动超时")
 	}
 }

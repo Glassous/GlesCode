@@ -20,10 +20,10 @@
   padding-right:4px!important;
   display:flex;align-items:center;justify-content:flex-end!important;
 }
-/* 信任横幅在 SplitView 中排第一，会把顶栏推离 y=0 而偏离 MyGo 原生按钮；
-   交换前两项的视觉 top，使顶栏贴顶、横幅紧随其下，后续行位置保持不变。 */
-.monaco-workbench > .monaco-grid-view > .monaco-grid-branch-node > .monaco-split-view2.vertical:has(> .monaco-scrollable-element > .split-view-container > .split-view-view.visible:nth-child(1) > .part.banner) > .monaco-scrollable-element > .split-view-container > .split-view-view:nth-child(1) { top:35px!important; z-index:20 }
-.monaco-workbench > .monaco-grid-view > .monaco-grid-branch-node > .monaco-split-view2.vertical:has(> .monaco-scrollable-element > .split-view-container > .split-view-view.visible:nth-child(1) > .part.banner) > .monaco-scrollable-element > .split-view-container > .split-view-view:nth-child(2) { top:0!important; z-index:30 }
+/* 信任横幅在 SplitView 中排在标题栏之前，会把顶栏推离 y=0，导致横幅关闭按钮与 MyGo 原生窗口按钮重叠；
+   当横幅可见时，固定标题栏贴顶 (top:0)、横幅紧随其下 (top:35px)，后续行位置保持不变。 */
+.monaco-workbench .monaco-split-view2.vertical:has(> .monaco-scrollable-element > .split-view-container > .split-view-view.visible > .part.banner) > .monaco-scrollable-element > .split-view-container > .split-view-view:has(> .part.banner) { top:35px!important; z-index:20 }
+.monaco-workbench .monaco-split-view2.vertical:has(> .monaco-scrollable-element > .split-view-container > .split-view-view.visible > .part.banner) > .monaco-scrollable-element > .split-view-container > .split-view-view:has(> .part.titlebar) { top:0!important; z-index:30 }
 .monaco-workbench .part.titlebar .window-controls-container { display:none!important }
 .monaco-workbench .part.titlebar .window-appicon {
   width:132px!important; background:none!important; display:flex!important;
@@ -54,6 +54,7 @@
 .gles-ready > :not(.gles-home) {display:none!important}
 .gles-home {width:min(318px,92%); color:var(--vscode-editor-foreground); pointer-events:auto; margin:auto; padding:20px 0}
 .gles-home h1 {display:flex;align-items:center;justify-content:center;gap:13px;margin:0 0 26px;font:650 35px/1.25 var(--gles-ui);letter-spacing:-1.6px}
+.gles-home .gles-subtitle {margin:-16px 0 22px;text-align:center;font:13px var(--gles-ui);color:var(--vscode-descriptionForeground)}
 .gles-home .gles-mark {width:42px;height:42px}
 .gles-action {
   cursor:pointer;display:flex;align-items:center;gap:14px;border:0;

@@ -40,7 +40,29 @@ try:
         page.set_default_timeout(18000)
         page.on('pageerror',lambda e:print(str(e)[:200]))
         page.on('response',lambda r:print(r.status,r.url.split('?')[0][:145]) if r.status>=400 else None)
+        # 1. 验证无文件夹（欢迎）模式
+        page.goto(f'http://127.0.0.1:{match[1]}/?tkn={token}')
+        welcome_home = page.locator('.gles-home')
+        welcome_home.wait_for()
+        page.wait_for_timeout(1500)
+        for label in ['打开文件夹','新建文件','打开文件','切换终端']:
+            assert welcome_home.get_by_role('button', name=label, exact=True).is_visible(), f'welcome action missing: {label}'
+        assert page.locator('.part.banner').first.is_hidden(), 'empty window should not show restricted banner'
+        tb_welcome = page.locator('.monaco-workbench .part.titlebar').first
+        tb_welcome_box = tb_welcome.bounding_box()
+        assert tb_welcome_box and abs(tb_welcome_box['y']) < 1, f'welcome titlebar should stay at y=0, got {tb_welcome_box}'
+        page.screenshot(path=repo / '.cache/welcome.png')
+        print('WELCOME OK')
+
+        # 2. 打开未信任文件夹，验证信任弹窗与横幅位置
         page.goto(f'http://127.0.0.1:{match[1]}/?tkn={token}&folder=/'+project.as_posix())
+        dialog = page.locator('.monaco-dialog-box')
+        dialog.wait_for(state='visible', timeout=18000)
+        assert '是否信任此文件夹中的文件的作者' in dialog.inner_text(), f'unexpected trust dialog: {dialog.inner_text()[:200]}'
+        page.screenshot(path=repo / '.cache/trust-dialog.png')
+        dialog.get_by_role('button', name=re.compile('我不信任')).click()
+        dialog.wait_for(state='hidden')
+        print('TRUST DIALOG OK')
         row = page.locator('.monaco-list-row').filter(has_text='main.ts').first
         row.wait_for()
         page.wait_for_timeout(4000)
@@ -62,6 +84,10 @@ try:
         assert drag == 'drag', f'titlebar app-region expected drag, got {drag!r}'
         tb_box = tb.bounding_box()
         assert tb_box and abs(tb_box['y']) < 1, f'titlebar should stay at y=0 even with banner, got {tb_box}'
+        bn = page.locator('.monaco-workbench .part.banner').first
+        bn.wait_for(state='visible')
+        bn_box = bn.bounding_box()
+        assert bn_box and bn_box['y'] >= tb_box['height'] - 1, f'banner must sit below titlebar, got titlebar={tb_box}, banner={bn_box}'
         assert not page.locator('.part.sidebar .composite-bar .codicon-explorer-view-icon').first.is_visible()
         print('ACTIVITYBAR OK')
         page.screenshot(path=repo / '.cache/home.png')

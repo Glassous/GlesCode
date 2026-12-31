@@ -1,6 +1,18 @@
 function mount(commands) {
+  const params = new URLSearchParams(location.search);
+  const isNoFolder = !params.get('folder') && !params.get('workspace');
   const run = id => commands.executeCommand(id).catch(error => console.error(error));
-  const actions = [
+  const callNative = name => (window.mygo && typeof window.mygo.call === 'function')
+    ? window.mygo.call(name).catch(error => console.error(error))
+    : null;
+  const openFolder = () => callNative('Gles.OpenFolder') || run('workbench.action.files.openFolder');
+  const openFile = () => callNative('Gles.OpenFile') || run('workbench.action.files.openFile');
+  const actions = isNoFolder ? [
+    [openFolder, 'folder-opened', '打开文件夹', 'Ctrl+K Ctrl+O'],
+    ['workbench.action.files.newUntitledFile', 'new-file', '新建文件', 'Ctrl+N'],
+    [openFile, 'go-to-file', '打开文件', 'Ctrl+O'],
+    ['workbench.action.terminal.toggleTerminal', 'terminal', '切换终端', 'Ctrl+`']
+  ] : [
     ['workbench.action.quickOpen', 'go-to-file', '转到文件', 'Ctrl+P'],
     ['workbench.action.findInFiles', 'search', '全局搜索', 'Ctrl+Shift+F'],
     ['workbench.view.scm', 'source-control', '查看更改', 'Ctrl+Shift+G'],
@@ -20,7 +32,7 @@ function mount(commands) {
     const hint = document.createElement('kbd');
     hint.textContent = shortcut;
     el.append(glyph, text, hint);
-    el.onclick = () => run(command);
+    el.onclick = () => (typeof command === 'function' ? command() : run(command));
     return el;
   }
   const container = document.querySelector('.monaco-workbench');
@@ -110,11 +122,28 @@ function mount(commands) {
       const mark = document.createElement('span');
       mark.className = 'gles-mark';
       name.prepend(mark);
-      home.append(name, ...actions.map(button));
+      if (isNoFolder) {
+        const subtitle = document.createElement('p');
+        subtitle.className = 'gles-subtitle';
+        subtitle.textContent = '打开项目文件夹或新建文件以开始';
+        home.append(name, subtitle, ...actions.map(button));
+      } else {
+        home.append(name, ...actions.map(button));
+      }
       area.append(home);
     }
   }
   decorate();
+  // 在 MyGo 容器中，将资源管理器空状态里的“打开文件夹”按钮接到系统原生目录选择器。
+  if (isNoFolder && window.mygo && typeof window.mygo.call === 'function') {
+    container.addEventListener('click', ev => {
+      const btn = ev.target.closest?.('.part.sidebar .welcome-view-content .monaco-button');
+      if (!btn || !btn.textContent?.includes('打开文件夹')) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      openFolder();
+    }, true);
+  }
   // Each split group owns its own empty state. Ignore Monaco text and terminal mutations.
   const editor = container.querySelector('.part.editor');
   if (editor) new MutationObserver(records => {
