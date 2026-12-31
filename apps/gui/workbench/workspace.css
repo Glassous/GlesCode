@@ -1,19 +1,39 @@
-/* Keep the workbench grid and Monaco virtual row sizes intact. */
+/* Keep the workbench grid and editor layout intact. */
 .monaco-workbench {
   --gles-accent: var(--vscode-activityBar-foreground);
   --gles-tint: color-mix(in srgb,var(--gles-accent) 12%,transparent);
   --gles-ui: "Segoe UI", "Microsoft YaHei UI", sans-serif;
   font-family:var(--gles-ui)!important;
 }
+.monaco-workbench .part.titlebar {
+  --app-region: drag;
+  -webkit-app-region: drag;
+  background:var(--vscode-titleBar-activeBackground);
+}
+.monaco-workbench .part.titlebar .titlebar-center,
+.monaco-workbench .part.titlebar .titlebar-right {
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+.monaco-workbench .part.titlebar .titlebar-right {
+  margin-right:var(--mygo-titlebar-inset-right, 138px)!important;
+  padding-right:4px!important;
+  display:flex;align-items:center;justify-content:flex-end!important;
+}
+/* 信任横幅在 SplitView 中排第一，会把顶栏推离 y=0 而偏离 MyGo 原生按钮；
+   交换前两项的视觉 top，使顶栏贴顶、横幅紧随其下，后续行位置保持不变。 */
+.monaco-workbench > .monaco-grid-view > .monaco-grid-branch-node > .monaco-split-view2.vertical:has(> .monaco-scrollable-element > .split-view-container > .split-view-view.visible:nth-child(1) > .part.banner) > .monaco-scrollable-element > .split-view-container > .split-view-view:nth-child(1) { top:35px!important; z-index:20 }
+.monaco-workbench > .monaco-grid-view > .monaco-grid-branch-node > .monaco-split-view2.vertical:has(> .monaco-scrollable-element > .split-view-container > .split-view-view.visible:nth-child(1) > .part.banner) > .monaco-scrollable-element > .split-view-container > .split-view-view:nth-child(2) { top:0!important; z-index:30 }
+.monaco-workbench .part.titlebar .window-controls-container { display:none!important }
 .monaco-workbench .part.titlebar .window-appicon {
-  width:124px!important; background:none!important; display:flex!important;
+  width:132px!important; background:none!important; display:flex!important;
   align-items:center; gap:9px; padding-left:14px; box-sizing:border-box;
 }
-.monaco-workbench .part.titlebar .window-appicon::after {
-  content:"GlesCode"; font:650 15px var(--gles-ui); letter-spacing:-.5px;
+.monaco-workbench .window-appicon::after {
+  content:"GlesCode"; font:650 14px "Segoe UI","Microsoft YaHei UI",sans-serif; letter-spacing:-.3px;
 }
 .gles-mark,.part.titlebar .window-appicon::before {
-  content:"";display:inline-block;width:21px;height:21px;flex-shrink:0;
+  content:"";display:inline-block;width:20px;height:20px;flex-shrink:0;
   background:var(--gles-accent);
   clip-path:polygon(26% 3%,98% 3%,85% 24%,38% 24%,22% 50%,38% 76%,65% 76%,72% 62%,47% 62%,59% 41%,100% 41%,77% 97%,26% 97%,0 50%);
 }
@@ -21,23 +41,12 @@
   border-radius:7px; border:1px solid var(--vscode-panel-border);
   background:var(--vscode-editor-background);box-shadow:none;
 }
-.monaco-workbench .action-item:has(> :is(.codicon-extensions-view-icon,.codicon-run-view-icon,.codicon-testing-view-icon,.codicon-copilot)),
-.monaco-workbench .part.titlebar .action-item:has(> :is(.codicon-accounts,.codicon-accounts-view-bar-icon)) {display:none!important}
-.monaco-workbench .part.sidebar .composite-bar .action-item:has(> :is(.codicon-explorer-view-icon,.codicon-search-view-icon,.codicon-source-control-view-icon)) {
-  width:58px!important; border-radius:6px;
-}
-.monaco-workbench .part.sidebar .composite-bar .action-item.checked::before {
-  content:"";position:absolute;inset:5px 2px;border-radius:6px;background:var(--gles-tint);
-}
-.monaco-workbench .part.sidebar .composite-bar .action-item.checked .action-label {color:var(--gles-accent)!important}
-.monaco-workbench .part.sidebar .composite-bar .action-item .active-item-indicator {display:none!important}
-.monaco-workbench .part.sidebar .composite-bar .action-label:is(.codicon-explorer-view-icon,.codicon-search-view-icon,.codicon-source-control-view-icon)::before {
-  font:600 13px var(--gles-ui)!important;
-}
-.monaco-workbench .part.sidebar .composite-bar .codicon-explorer-view-icon::before {content:"文件"!important}
-.monaco-workbench .part.sidebar .composite-bar .codicon-search-view-icon::before {content:"搜索"!important}
-.monaco-workbench .part.sidebar .composite-bar .codicon-source-control-view-icon::before {content:"Git"!important}
+.monaco-workbench .action-item:has(> :is(.codicon-run-view-icon,.codicon-testing-view-icon,.codicon-copilot)),
+.monaco-workbench .part.titlebar .action-item:has(> :is(.codicon-accounts)),
+.monaco-workbench .part.activitybar .action-item:has(> :is(.codicon-accounts-view-bar-icon,.codicon-settings-view-bar-icon)) {display:none!important}
+.monaco-workbench .part.activitybar .action-item.checked .action-label { color:var(--gles-accent)!important; }
 .monaco-workbench .part.sidebar .monaco-list-row {border-radius:5px}
+.monaco-workbench .tab.action-label {font-size:13px}
 .monaco-workbench .part.sidebar .pane-header .title {letter-spacing:.5px;font-weight:600}
 .monaco-workbench .part.sidebar :is(.monaco-inputbox,.monaco-button) {border-radius:6px}
 .monaco-workbench .part.editor .tabs-container > .tab {font:500 13px var(--gles-ui)}
@@ -55,13 +64,10 @@
 .gles-action:focus-visible {outline:1px solid var(--gles-accent)}
 .gles-home .gles-action .codicon {color:var(--gles-accent);font-size:17px}
 .gles-action kbd {margin-left:auto;color:var(--vscode-descriptionForeground);font:12px var(--gles-ui);background:var(--vscode-sideBar-background);border:1px solid var(--vscode-panel-border);padding:2px 7px;border-radius:5px}
-.gles-tools {position:relative;z-index:2;pointer-events:auto;display:flex;align-items:center;gap:2px;-webkit-app-region:no-drag}
-.gles-tools .gles-action {padding:0;width:29px;height:26px;justify-content:center;border-radius:5px}
+.gles-tools {position:relative;z-index:2;pointer-events:auto;display:flex;align-items:center;gap:2px;margin-left:auto!important;margin-right:4px;--app-region:no-drag;-webkit-app-region:no-drag}
+.gles-tools .gles-action {padding:0;width:28px;height:26px;justify-content:center;border-radius:5px}
 .gles-tools .gles-action :not(.codicon) {display:none}
-@media (max-width:760px) {
-  .monaco-workbench .part.titlebar .window-appicon {width:42px!important}
-  .monaco-workbench .part.titlebar .window-appicon::after,.gles-tools {display:none}
-}
+.gles-tools .gles-action .codicon {font-size:16px;color:var(--vscode-titleBar-activeForeground)}
 
 .gles-ready {container-type:inline-size}
 @container (max-width:275px) {
@@ -69,11 +75,6 @@
   .gles-home h1 {font-size:21px;letter-spacing:-.5px}
   .gles-home .gles-mark {width:26px;height:26px}
 }
-.monaco-workbench .part.sidebar .composite-bar .action-item.checked .action-label {
-  background-color:var(--gles-tint)!important;border-radius:6px;
-}
-.monaco-workbench .part.titlebar .titlebar-right {justify-content:flex-end!important}
-.monaco-workbench .part.titlebar .titlebar-right .gles-tools {margin-left:auto}
 .monaco-workbench .part.titlebar .titlebar-right .action-item {margin-inline:1px}
 .monaco-workbench .part.sidebar .pane-header,
 .monaco-workbench .part.sidebar .composite.title {background:var(--vscode-sideBar-background)!important}
@@ -81,8 +82,3 @@
 .monaco-workbench .part.sidebar .title-label h2 {font-size:12px!important}
 .monaco-workbench .part.editor .tabs-container .tab.active .label-name {font-weight:600}
 .monaco-workbench .part.panel .composite-bar .action-label {font-size:12px!important}
-
-.monaco-workbench .part.sidebar .composite-bar li.action-item[aria-selected=true] {
-  background:var(--gles-tint);box-shadow:inset 0 -2px var(--gles-accent);
-}
-.monaco-workbench .part.titlebar .titlebar-right .gles-tools {margin-right:8px}

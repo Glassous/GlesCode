@@ -1,0 +1,310 @@
+package installer
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/windows/registry"
+)
+
+func testSystem(t *testing.T) *System {
+	t.Helper()
+	suffix := make([]byte, 8)
+	_, _ = rand.Read(suffix)
+	leaf := "t_" + hex.EncodeToString(suffix)
+	base := `Software\GlesCodeTests\` + leaf
+	key, _, err := registry.CreateKey(registry.CURRENT_USER, base, registry.ALL_ACCESS)
+	if err != nil {
+		t.Fatalf("create temp reg key: %v", err)
+	}
+	key.Close()
+	t.Cleanup(func() {
+		pk, err := registry.OpenKey(registry.CURRENT_USER, `Software\GlesCodeTests`, 0x10000|registry.ENUMERATE_SUB_KEYS)
+		if err == nil {
+			_ = deleteTreeAt(pk, leaf)
+			pk.Close()
+		}
+		// 仅在父键为空时删除测试根键，不影响并发测试。
+		_ = registry.DeleteKey(registry.CURRENT_USER, `Software\GlesCodeTests`)
+	})
+	dir := t.TempDir()
+	return &System{
+		Root:          registry.CURRENT_USER,
+		RegBase:       base,
+		LocalAppData:  filepath.Join(dir, "Local"),
+		AppData:       filepath.Join(dir, "Roaming"),
+		DesktopDir:    filepath.Join(dir, "Desktop"),
+		SkipBroadcast: true,
+	}
+}
+
+func TestAddRemovePathEntry(t *testing.T) {
+	env := `%USERPROFILE%\bin;C:\Tools;D:\GlesCode\`
+	got, ok := AddPathEntry(env, `d:\glescode`)
+	if ok || got != env {
+		t.Fatalf("expected no duplicate, got %q changed=%v", got, ok)
+	}
+	got, ok = AddPathEntry(env, `C:\Tools\sub`)
+	if !ok || got != env+`;C:\Tools\sub` {
+		t.Fatalf("unexpected add: %q %v", got, ok)
+	}
+	got, ok = RemovePathEntry(got, `c:\tools\`)
+	if !ok || strings.Contains(strings.ToLower(got), `c:\tools;`) || !strings.Contains(got, `%USERPROFILE%\bin`) {
+		t.Fatalf("remove damaged other entries: %q", got)
+	}
+	if !strings.Contains(got, `D:\GlesCode`) {
+		t.Fatalf("remove removed wrong entry: %q", got)
+	}
+}
+
+func TestUserPathPreservesExpandString(t *testing.T) {
+	s := testSystem(t)
+	k, err := s.createKey(EnvironmentRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.SetExpandStringValue("Path", `%USERPROFILE%\custom;C:\Windows`)
+	k.Close()
+
+	if _, err := s.updateUserPath(`C:\Apps\GlesCode`, false); err != nil {
+		t.Fatal(err)
+	}
+	k, _ = s.createKey(EnvironmentRel)
+	val, typ, err := k.GetStringValue("Path")
+	k.Close()
+	if err != nil || typ != registry.EXPAND_SZ {
+		t.Fatalf("expected REG_EXPAND_SZ, got type=%d err=%v", typ, err)
+	}
+	if !strings.HasPrefix(val, `%USERPROFILE%\custom;`) || !strings.HasSuffix(val, `;C:\Apps\GlesCode`) {
+		t.Fatalf("unexpected PATH: %q", val)
+	}
+	if _, err := s.updateUserPath(`C:\Apps\GlesCode`, true); err != nil {
+		t.Fatal(err)
+	}
+	k, _ = s.createKey(EnvironmentRel)
+	val, _, _ = k.GetStringValue("Path")
+	k.Close()
+	if strings.Contains(strings.ToLower(val), "glescode") || !strings.Contains(val, "%USERPROFILE%") {
+		t.Fatalf("unexpected PATH after remove: %q", val)
+	}
+}
+
+func TestRegistryIntegrationAndCleanup(t *testing.T) {
+	s := testSystem(t)
+	// 预置模拟 HKLM 默认关联与另一个程序的值，验证绝不被覆盖。
+	pre, err := s.createKey(`Software\Classes\.py`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre.SetStringValue("", "Python.File")
+	pre.Close()
+	ow, err := s.createKey(`Software\Classes\.py\OpenWithProgids`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ow.SetStringValue("OtherProg", "keep")
+	ow.Close()
+
+	dir := filepath.Join(t.TempDir(), "App")
+	_ = os.MkdirAll(dir, 0755)
+	opts := Options{Dir: dir, AddToPath: true, ContextMenu: true, FileAssoc: true, DesktopShortcut: true}
+	added, err := s.applyRegistry(opts, dir, "0.1.0", 12345)
+	if err != nil {
+		t.Fatalf("applyRegistry: %v", err)
+	}
+	if len(added) != len(CodeExtensions) {
+		t.Fatalf("expected %d exts, got %d", len(CodeExtensions), len(added))
+	}
+
+	uk, err := s.createKey(UninstallKeyRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _ := uk.GetStringValue("QuietUninstallString"); v != `"`+filepath.Join(dir, "Uninstall.exe")+`" /S` {
+		t.Fatalf("unexpected QuietUninstallString: %q", v)
+	}
+	uk.Close()
+
+	for _, rel := range []string{DirShellKeyRel, DirBgShellKeyRel} {
+		ck, err := s.createKey(rel + `\command`)
+		if err != nil {
+			t.Fatalf("missing %s\\command: %v", rel, err)
+		}
+		v, _, _ := ck.GetStringValue("")
+		ck.Close()
+		if !strings.Contains(v, filepath.Join(dir, "GlesCode.exe")) {
+			t.Fatalf("unexpected command in %s: %q", rel, v)
+		}
+	}
+
+	for _, rel := range []string{ProgIDKeyRel + `\shell\open\command`, AppClassKeyRel + `\shell\open\command`, DirShellKeyRel + `\command`} {
+		ck, err := s.openKey(rel)
+		if err != nil {
+			t.Fatalf("missing shell open command key %s: %v", rel, err)
+		}
+		if v, _, _ := ck.GetStringValue(""); !strings.Contains(v, `" %1"`) && !strings.Contains(v, `"%1"`) {
+			t.Fatalf("unexpected command value for %s: %q", rel, v)
+		}
+		ck.Close()
+	}
+	// 卸载清理后验证非空子键被递归删除，而其它程序关联值保留。
+	if err := s.removeRegistry(added); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{UninstallKeyRel, DirShellKeyRel, DirBgShellKeyRel, ProgIDKeyRel, AppClassKeyRel} {
+		if k, err := s.openKey(rel); err == nil {
+			k.Close()
+			t.Fatalf("expected %s removed", rel)
+		}
+	}
+	pre, err = s.openKey(`Software\Classes\.py`)
+	if err != nil {
+		t.Fatalf(".py key must remain: %v", err)
+	}
+	if v, _, _ := pre.GetStringValue(""); v != "Python.File" {
+		t.Fatalf("default value of .py was modified: %q", v)
+	}
+	pre.Close()
+	ow, err = s.openKey(`Software\Classes\.py\OpenWithProgids`)
+	if err != nil {
+		t.Fatalf("OpenWithProgids must remain: %v", err)
+	}
+	if v, _, err := ow.GetStringValue("OtherProg"); err != nil || v != "keep" {
+		t.Fatalf("other prog value lost: %q %v", v, err)
+	}
+	if _, _, err := ow.GetStringValue(ProgID); err != registry.ErrNotExist {
+		t.Fatalf("GlesCode.File value should be deleted, got %v", err)
+	}
+	ow.Close()
+}
+
+func TestZipSlipRejected(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, name := range []string{"ok.txt", "../evil.txt"} {
+		w, _ := zw.Create(name)
+		_, _ = w.Write([]byte("x"))
+	}
+	_ = zw.Close()
+	dest := t.TempDir()
+	_, _, _, err := extractZip(context.Background(), buf.Bytes(), dest, nil)
+	if err == nil {
+		t.Fatal("expected zip slip to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "ok.txt")); !os.IsNotExist(err) {
+		t.Fatal("must validate all entries before extracting")
+	}
+}
+
+func makeTestPayload(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	files := map[string]string{
+		"GlesCode.exe":      "exe",
+		"Uninstall.exe":     "uninstaller",
+		"runtime/node.exe":  "node",
+		"notices/CodeOSS":   "license",
+		"LICENSE":           "mit",
+		"runtime/extra.txt": "temp",
+	}
+	for k, v := range files {
+		w, _ := zw.Create(k)
+		_, _ = w.Write([]byte(v))
+	}
+	_ = zw.Close()
+	return buf.Bytes()
+}
+
+func TestInstallAndUninstallEndToEnd(t *testing.T) {
+	s := testSystem(t)
+	dir := filepath.Join(t.TempDir(), "Programs", "GlesCode")
+	opts := Options{Dir: dir, AddToPath: true, ContextMenu: true, FileAssoc: true, DesktopShortcut: true}
+	var lastPct int
+	m, err := Install(context.Background(), s, opts, "0.1.0", makeTestPayload(t), false, func(p Progress) {
+		lastPct = p.Percent
+	})
+	if err != nil {
+		t.Fatalf("Install failed: %v", err)
+	}
+	if lastPct != 100 || m == nil {
+		t.Fatalf("expected completion, got %v %+v", lastPct, m)
+	}
+	for _, f := range []string{"GlesCode.exe", "Uninstall.exe", `runtime\node.exe`, "LICENSE"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Fatalf("expected %s: %v", f, err)
+		}
+	}
+	for _, lnk := range []string{"GlesCode.lnk", "卸载 GlesCode.lnk"} {
+		if _, err := os.Stat(filepath.Join(s.startMenuDir(), lnk)); err != nil {
+			t.Fatalf("missing start menu shortcut %s: %v", lnk, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(s.DesktopDir, "GlesCode.lnk")); err != nil {
+		t.Fatalf("missing desktop shortcut: %v", err)
+	}
+
+	outDir, err := Uninstall(context.Background(), s, "", UninstallOptions{DeleteUserData: true}, nil)
+	if err != nil {
+		t.Fatalf("Uninstall failed: %v", err)
+	}
+	if !strings.EqualFold(outDir, dir) {
+		t.Fatalf("unexpected uninstall dir %q", outDir)
+	}
+	// 程序文件被删除，仅 Uninstall.exe 留给自删脚本。
+	for _, f := range []string{"GlesCode.exe", `runtime\node.exe`, "LICENSE"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s deleted, err=%v", f, err)
+		}
+	}
+	if _, err := os.Stat(s.userDataDir()); !os.IsNotExist(err) {
+		t.Fatalf("expected user data dir deleted, err=%v", err)
+	}
+	if s.RemainingShortcutsForTest() {
+		t.Fatal("shortcuts not removed")
+	}
+}
+
+func (s *System) RemainingShortcutsForTest() bool {
+	_, err := os.Stat(s.startMenuDir())
+	return err == nil
+}
+
+func TestValidateInstallDir(t *testing.T) {
+	if err := ValidateInstallDir(`C:\`); err == nil {
+		t.Fatal("root dir must be rejected")
+	}
+	if err := ValidateInstallDir(`relative\path`); err == nil {
+		t.Fatal("relative dir must be rejected")
+	}
+	if err := ValidateInstallDir(filepath.Join(os.Getenv("SystemRoot"), "sub-test")); err == nil {
+		t.Fatal("system dir must be rejected")
+	}
+}
+
+func TestScheduleSelfDelete(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "SelfDel")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dummy.txt"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ScheduleSelfDelete(dir)
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	t.Fatal("directory was not self-deleted")
+}

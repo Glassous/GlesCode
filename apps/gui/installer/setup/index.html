@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GlesCode 安装向导</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg:#FAF9F6; --rail:#F0EFEA; --card:#FFFFFF; --text:#233043; --muted:#647080;
+  --accent:#1758A8; --accent-soft:rgba(23,88,168,.10); --line:#DDDCD8; --danger:#C4362B;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg:#15181E; --rail:#1D2129; --card:#1D2129; --text:#DFE6ED; --muted:#98A4B3;
+    --accent:#71DFCD; --accent-soft:rgba(113,223,205,.12); --line:#303743; --danger:#F07167;
+  }
+}
+* { box-sizing:border-box; }
+html,body { margin:0; height:100%; font:14px/1.6 "Segoe UI","Microsoft YaHei UI",sans-serif; background:var(--bg); color:var(--text); user-select:none; }
+#app { display:flex; height:100vh; }
+aside { width:236px; background:var(--rail); border-right:1px solid var(--line); padding:30px 22px; display:flex; flex-direction:column; flex-shrink:0; }
+.brand { display:flex; align-items:center; gap:12px; font-size:22px; font-weight:700; letter-spacing:-.5px; margin-bottom:6px; }
+.mark { width:28px; height:28px; background:var(--accent); clip-path:polygon(26% 3%,98% 3%,85% 24%,38% 24%,22% 50%,38% 76%,65% 76%,72% 62%,47% 62%,59% 41%,100% 41%,77% 97%,26% 97%,0 50%); flex-shrink:0; }
+.ver { color:var(--muted); font-size:12px; margin-bottom:34px; padding-left:40px; }
+ol { list-style:none; padding:0; margin:0; counter-reset:step; }
+li.step { position:relative; padding:10px 0 10px 40px; color:var(--muted); font-size:13px; counter-increment:step; }
+li.step::before { content:counter(step); position:absolute; left:0; top:9px; width:26px; height:26px; border-radius:50%; border:1.5px solid var(--line); display:grid; place-items:center; font-size:12px; background:var(--bg); }
+li.step.active { color:var(--text); font-weight:600; }
+li.step.active::before { border-color:var(--accent); color:var(--accent); }
+li.step.done::before { content:"✓"; background:var(--accent); color:var(--bg); border-color:var(--accent); font-weight:700; }
+aside footer { margin-top:auto; color:var(--muted); font-size:12px; }
+main { flex:1; display:flex; flex-direction:column; min-width:0; }
+.content { flex:1; padding:36px 44px 20px; overflow:auto; }
+.page { display:none; animation:fade .18s ease-out; }
+.page.show { display:block; }
+@keyframes fade { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
+h1 { font-size:24px; margin:0 0 10px; letter-spacing:-.4px; }
+.sub { color:var(--muted); margin:0 0 26px; }
+.features { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin:24px 0; }
+.feature { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; }
+.feature b { display:block; margin-bottom:4px; }
+.feature span { color:var(--muted); font-size:12.5px; }
+.notice { background:var(--accent-soft); border:1px solid color-mix(in srgb,var(--accent) 25%,transparent); padding:12px 16px; border-radius:8px; font-size:13px; margin-top:14px; }
+label.field { display:block; font-weight:600; margin-bottom:8px; }
+.row { display:flex; gap:10px; }
+input[type=text] { flex:1; height:40px; padding:0 12px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--text); font-size:14px; user-select:text; outline:none; }
+input[type=text]:focus { border-color:var(--accent); }
+button { cursor:pointer; border:1px solid var(--line); background:var(--rail); color:var(--text); height:38px; padding:0 18px; border-radius:6px; font:13.5px "Segoe UI","Microsoft YaHei UI",sans-serif; transition:filter .12s; }
+button:hover:not(:disabled) { filter:brightness(1.06); }
+button:disabled { opacity:.45; cursor:default; }
+button.primary { background:var(--accent); color:var(--bg); border-color:var(--accent); font-weight:600; min-width:104px; }
+.err { color:var(--danger); font-size:13px; margin-top:10px; min-height:20px; }
+.space { color:var(--muted); font-size:13px; margin-top:6px; }
+.checks { display:flex; flex-direction:column; gap:12px; }
+.check { display:flex; align-items:flex-start; gap:10px; padding:13px 15px; background:var(--card); border:1px solid var(--line); border-radius:8px; cursor:pointer; }
+.check input { margin:3px 0 0; accent-color:var(--accent); width:16px; height:16px; }
+.check b { display:block; font-weight:600; }
+.check span { color:var(--muted); font-size:12px; }
+.progress-wrap { margin:30px 0 16px; }
+.bar { height:10px; border-radius:6px; background:var(--line); overflow:hidden; }
+.bar > div { height:100%; width:0%; background:var(--accent); transition:width .15s ease; border-radius:6px; }
+.bar-info { display:flex; justify-content:space-between; margin-top:10px; font-size:13px; }
+#detail { color:var(--muted); font-size:12.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; direction:rtl; text-align:left; }
+summary { font-weight:600; }
+.done-list { margin:18px 0 22px; padding:0; list-style:none; }
+.done-list li { padding:6px 0; color:var(--text); }
+.done-list li::before { content:"✓  "; color:var(--accent); font-weight:700; }
+.footer { border-top:1px solid var(--line); background:var(--rail); padding:14px 28px; display:flex; justify-content:space-between; align-items:center; min-height:66px; }
+.hint { color:var(--muted); font-size:12px; }
+.btns { display:flex; gap:10px; }
+.banner { display:none; background:rgba(196,54,43,.10); border:1px solid rgba(196,54,43,.35); color:var(--text); padding:10px 14px; border-radius:8px; margin-bottom:18px; font-size:13px; }
+.banner button { margin-left:10px; height:28px; padding:0 12px; font-size:12px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <aside>
+    <div class="brand"><span class="mark"></span>GlesCode</div>
+    <div class="ver" id="verLabel">版本 0.1.0</div>
+    <ol id="steps">
+      <li class="step active">欢迎</li>
+      <li class="step">安装位置</li>
+      <li class="step">集成选项</li>
+      <li class="step">安装进度</li>
+      <li class="step">完成</li>
+    </ol>
+    <footer>当前用户安装 · 免管理员权限</footer>
+  </aside>
+  <main>
+    <div class="content">
+      <div class="banner" id="runningBanner">
+        检测到 GlesCode 正在运行，继续安装将自动关闭它。
+        <button id="ignoreRunningBtn">仍然继续</button>
+      </div>
+
+      <section class="page show" data-page="0">
+        <h1>欢迎使用 GlesCode 安装向导</h1>
+        <p class="sub">轻量、专注的 Windows 代码编辑器</p>
+        <div class="features">
+          <div class="feature"><b>代码编辑与 Diff</b><span>基于 Code OSS 的专业编辑体验与变更对比</span></div>
+          <div class="feature"><b>内置 Git 与终端</b><span>左栏审查、暂存与提交，随开随用的终端</span></div>
+          <div class="feature"><b>扩展商店</b><span>内置 Open VSX 商店，同时支持本地 VSIX 安装</span></div>
+          <div class="feature"><b>简体中文</b><span>默认中文界面，深浅主题随系统自动切换</span></div>
+        </div>
+        <div class="notice" id="introNotice">安装到当前用户的 AppData 目录，无需管理员权限。安装完成后可通过 Windows 设置、开始菜单或安装目录下的 Uninstall.exe 卸载。</div>
+      </section>
+
+      <section class="page" data-page="1">
+        <h1>选择安装位置</h1>
+        <p class="sub">将 GlesCode 安装到以下文件夹。若目录已存在 GlesCode，将执行覆盖升级。</p>
+        <label class="field" for="dirInput">安装路径</label>
+        <div class="row">
+          <input type="text" id="dirInput" spellcheck="false">
+          <button id="browseBtn">浏览...</button>
+        </div>
+        <div class="space" id="spaceInfo"></div>
+        <div class="err" id="dirErr"></div>
+      </section>
+
+      <section class="page" data-page="2">
+        <h1>选择系统集成选项</h1>
+        <p class="sub">所有写入均位于当前用户（HKCU）范围，不修改系统级默认程序。</p>
+        <div class="checks">
+          <label class="check"><input type="checkbox" id="optPath" checked><div><b>添加到用户 PATH 环境变量</b><span>安装后可在终端直接运行 GlesCode 命令</span></div></label>
+          <label class="check"><input type="checkbox" id="optCtx" checked><div><b>添加右键菜单“使用 GlesCode 打开”</b><span>在文件夹或文件夹空白处右键即可打开</span></div></label>
+          <label class="check"><input type="checkbox" id="optAssoc" checked><div><b>注册常见代码文件到“打开方式”</b><span>加入 .go .py .js .ts .json .md 等格式的打开方式列表，不改变默认打开程序</span></div></label>
+          <label class="check"><input type="checkbox" id="optDesk" checked><div><b>创建桌面快捷方式</b><span>同时始终创建开始菜单快捷方式与“卸载 GlesCode”入口</span></div></label>
+        </div>
+        <div class="notice">将自动注册到系统“设置 → 应用”卸载列表，并提供完整的卸载信息。</div>
+      </section>
+
+      <section class="page" data-page="3">
+        <h1 id="progTitle">正在安装 GlesCode</h1>
+        <p class="sub" id="progSub">请稍候，正在将 GlesCode 安装到您的计算机。</p>
+        <div class="progress-wrap">
+          <div class="bar"><div id="barFill"></div></div>
+          <div class="bar-info"><span id="stepLabel">准备安装</span><span id="pctLabel">0%</span></div>
+        </div>
+        <div id="detail"></div>
+        <div class="err" id="installErr"></div>
+      </section>
+
+      <section class="page" data-page="4">
+        <h1>安装完成</h1>
+        <p class="sub" id="doneSub">GlesCode 已成功安装到您的计算机。</p>
+        <ul class="done-list" id="doneList"></ul>
+        <label class="check" style="max-width:360px"><input type="checkbox" id="launchNow" checked><div><b>立即启动 GlesCode</b></div></label>
+        <p class="sub" style="margin-top:22px">卸载方式：Windows 设置 → 应用，或开始菜单中的“卸载 GlesCode”。</p>
+      </section>
+    </div>
+
+    <div class="footer">
+      <span class="hint" id="footerHint">无需管理员权限</span>
+      <div class="btns">
+        <button id="cancelBtn">取消</button>
+        <button id="backBtn" style="display:none">上一步</button>
+        <button id="nextBtn" class="primary">下一步</button>
+      </div>
+    </div>
+  </main>
+</div>
+<script>
+(function() {
+  let cur = 0;
+  let opts = null;
+  let defaults = null;
+  let installing = false;
+  let finished = false;
+  let cancelled = false;
+  let runningConfirmed = false;
+
+  const $ = id => document.getElementById(id);
+  const pages = [...document.querySelectorAll('.page')];
+  const steps = [...document.querySelectorAll('#steps .step')];
+
+  function mb(n) { return Math.max(1, Math.round(n / 1048576)) + ' MB'; }
+
+  function renderNav() {
+    pages.forEach((p, i) => p.classList.toggle('show', i === cur));
+    steps.forEach((s, i) => {
+      s.classList.toggle('active', i === cur);
+      s.classList.toggle('done', i < cur);
+    });
+    const back = $('backBtn'), next = $('nextBtn'), cancel = $('cancelBtn');
+    back.style.display = (cur === 1 || cur === 2) ? '' : 'none';
+    cancel.style.display = (cur < 3 || (cur === 3 && installing)) ? '' : 'none';
+    cancel.disabled = installing && cancelled;
+    next.disabled = false;
+    if (cur === 0) { next.textContent = '下一步'; $('footerHint').textContent = '无需管理员权限'; }
+    else if (cur === 1) { next.textContent = '下一步'; $('footerHint').textContent = ''; }
+    else if (cur === 2) { next.textContent = '安装'; $('footerHint').textContent = opts && opts.installed ? '将覆盖更新现有版本' : ''; }
+    else if (cur === 3) {
+      next.style.display = 'none';
+      $('footerHint').textContent = '正在写入文件，请稍候...';
+    } else {
+      next.style.display = '';
+      next.textContent = '完成';
+      cancel.style.display = 'none';
+      $('footerHint').textContent = '';
+    }
+    if (cur !== 3) next.style.display = '';
+  }
+
+  function go(n) {
+    cur = n;
+    if (cur === 1) updateSpace();
+    renderNav();
+  }
+
+  async function updateSpace() {
+    try {
+      const info = await mygo.call('Setup.DiskInfo', $('dirInput').value.trim());
+      $('spaceInfo').textContent = `所需空间：${mb(info.neededBytes || defaults.neededBytes)}　·　当前磁盘可用：${mb(info.freeBytes)}`;
+    } catch (_) {}
+  }
+
+  $('dirInput').addEventListener('input', () => { $('dirErr').textContent = ''; updateSpace(); });
+
+  $('browseBtn').onclick = async () => {
+    try {
+      const dir = await mygo.call('Setup.BrowseDir', $('dirInput').value.trim());
+      if (dir) { $('dirInput').value = dir; $('dirErr').textContent = ''; updateSpace(); }
+    } catch (e) { $('dirErr').textContent = String(e); }
+  };
+
+  $('backBtn').onclick = () => { if (cur > 1 && cur < 3) go(cur - 1); };
+
+  $('ignoreRunningBtn').onclick = () => { runningConfirmed = true; $('runningBanner').style.display = 'none'; };
+
+  $('cancelBtn').onclick = async () => {
+    if (installing) {
+      cancelled = true;
+      $('footerHint').textContent = '正在取消并回滚新写入的文件...';
+      await mygo.call('Setup.CancelInstall').catch(() => {});
+    } else {
+      await mygo.call('Setup.CloseInstaller', false);
+    }
+  };
+
+  $('nextBtn').onclick = async () => {
+    if (cur === 0) return go(1);
+    if (cur === 1) {
+      const dir = $('dirInput').value.trim();
+      $('dirErr').textContent = '正在检查目录权限...';
+      const msg = await mygo.call('Setup.ValidateDir', dir).catch(e => String(e));
+      if (msg) { $('dirErr').textContent = msg; return; }
+      $('dirErr').textContent = '';
+      return go(2);
+    }
+    if (cur === 2) {
+      const target = $('dirInput').value.trim();
+      if (!runningConfirmed) {
+        try {
+          if (await mygo.call('Setup.IsRunning', target)) {
+            $('runningBanner').style.display = 'block';
+          }
+        } catch (_) {}
+      }
+      startInstall();
+      return;
+    }
+    if (cur === 4) {
+      await mygo.call('Setup.CloseInstaller', finished && $('launchNow').checked);
+    }
+  };
+
+  async function startInstall() {
+    opts = {
+      dir: $('dirInput').value.trim(),
+      addToPath: $('optPath').checked,
+      contextMenu: $('optCtx').checked,
+      fileAssoc: $('optAssoc').checked,
+      desktopShortcut: $('optDesk').checked
+    };
+    go(3);
+    $('barFill').style.width = '0%';
+    $('pctLabel').textContent = '0%';
+    $('detail').textContent = '';
+    $('installErr').textContent = '';
+    installing = true; finished = false; cancelled = false;
+    $('nextBtn').style.display = 'none';
+    try {
+      await mygo.call('Setup.StartInstall', opts, true);
+    } catch (e) {
+      installing = false;
+      showInstallFailure(String(e), false);
+    }
+  }
+
+  function showInstallFailure(msg, isCancelled) {
+    $('nextBtn').style.display = '';
+    $('nextBtn').textContent = '返回修改';
+    $('nextBtn').onclick = () => location.reload();
+    $('cancelBtn').style.display = '';
+    $('stepLabel').textContent = isCancelled ? '安装已取消' : '安装失败';
+    $('installErr').textContent = msg;
+    $('footerHint').textContent = '已清理本次新建的文件';
+  }
+
+  window.mygo.on('install-progress', p => {
+    if (cur !== 3 && p.state === 'running') return;
+    $('barFill').style.width = (p.percent || 0) + '%';
+    $('pctLabel').textContent = (p.percent || 0) + '%';
+    $('stepLabel').textContent = p.step || '';
+    if (p.detail) $('detail').textContent = p.detail;
+    if (p.state === 'done') {
+      installing = false; finished = true;
+      $('footerHint').textContent = '安装完成';
+      const o = opts || {};
+      const items = [`安装位置：${$('dirInput').value.trim()}`];
+      if (o.addToPath) items.push('已加入用户 PATH 环境变量');
+      if (o.contextMenu) items.push('已添加右键菜单“使用 GlesCode 打开”');
+      if (o.fileAssoc) items.push('已加入常见代码文件的“打开方式”');
+      if (o.desktopShortcut) items.push('已创建桌面快捷方式');
+      items.push('已创建开始菜单与卸载快捷方式');
+      $('doneList').innerHTML = items.map(t => `<li>${t.replace(/</g, '&lt;')}</li>`).join('');
+      go(4);
+    } else if (p.state === 'cancelled') {
+      installing = false;
+      showInstallFailure(p.errorMsg || '安装已取消', true);
+    } else if (p.state === 'error') {
+      installing = false;
+      showInstallFailure(p.errorMsg || '发生未知错误', false);
+    }
+  });
+
+  window.addEventListener('DOMContentLoaded', async () => {
+    defaults = await mygo.call('Setup.GetDefaults');
+    opts = { installed: defaults.installed };
+    $('verLabel').textContent = '版本 ' + defaults.version;
+    $('dirInput').value = defaults.dir;
+    if (defaults.options) {
+      $('optPath').checked = defaults.options.addToPath;
+      $('optCtx').checked = defaults.options.contextMenu;
+      $('optAssoc').checked = defaults.options.fileAssoc;
+      $('optDesk').checked = defaults.options.desktopShortcut;
+    }
+    if (!defaults.payloadAvailable) {
+      $('introNotice').textContent = '提示：当前为开发调试构建，未嵌入安装负载包（请使用 build.ps1 -Installer 构建正式安装程序）。';
+      $('introNotice').style.borderColor = 'var(--danger)';
+    }
+    renderNav();
+  });
+})();
+</script>
+</body>
+</html>

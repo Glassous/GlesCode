@@ -1,12 +1,15 @@
 function configure(options) {
+  const baked = __GLES_PRODUCT_JSON__;
   options.productConfiguration = {
-    ...options.productConfiguration, nameShort:'GlesCode', nameLong:'GlesCode',
-    extensionsGallery:undefined,  enableTelemetry:false
+    ...options.productConfiguration, ...baked,
+    nameShort:'GlesCode', nameLong:'GlesCode',
+    enableTelemetry:false
   };
   const palette = (paper, rail, text, accent, line, selected) => ({
     'editor.background':paper, 'editor.foreground':text, 'sideBar.background':rail,
     'activityBar.background':rail, 'activityBar.activeBorder':accent,
     'activityBar.foreground':accent, 'focusBorder':accent,
+    'activityBar.inactiveForeground':text, 'activityBar.activeBackground':selected,
     'list.activeSelectionBackground':selected,'list.activeSelectionForeground':text,
     'editorGroupHeader.tabsBackground':rail, 'tab.activeBackground':paper,
     'tab.activeBorderTop':accent, 'tab.inactiveBackground':rail,
@@ -26,7 +29,8 @@ function configure(options) {
   options.configurationDefaults = {
     ...options.configurationDefaults,
     'workbench.startupEditor':'none', 'workbench.secondarySideBar.defaultVisibility':'hidden',
-    'workbench.activityBar.location':'top', 'workbench.layoutControl.enabled':false,
+    'workbench.activityBar.location':'default', 'workbench.layoutControl.enabled':false,
+    'window.titleBarStyle':'custom', 'window.controlsStyle':'hidden',
     'window.autoDetectColorScheme':true, 'workbench.preferredDarkColorTheme':'Dark Modern',
     'workbench.preferredLightColorTheme':'Light Modern', 'workbench.colorCustomizations':{
       '[Dark Modern]':palette('#15181E','#1D2129','#DFE6ED','#71DFCD','#303743','#27343A'),
@@ -36,8 +40,9 @@ function configure(options) {
     'workbench.tree.renderIndentGuides':'onHover', 'terminal.integrated.fontSize':14,
     'editor.minimap.enabled':false,'editor.fontSize':15,'editor.lineHeight':24,
     'editor.fontFamily':"Consolas, 'Microsoft YaHei UI', monospace",
-    'extensions.ignoreRecommendations':true,'extensions.autoCheckUpdates':false,
+    'extensions.ignoreRecommendations':false,'extensions.autoCheckUpdates':true,
     'extensions.autoUpdate':false,'chat.disableAIFeatures':true,
-    'telemetry.telemetryLevel':'off','update.mode':'none','diffEditor.renderSideBySide':true
+    'telemetry.telemetryLevel':'off','update.mode':'none','diffEditor.renderSideBySide':true,
+    'remote.extensionKind':__GLES_REMOTE_KIND_MAP__
   };
 }

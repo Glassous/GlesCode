@@ -48,6 +48,22 @@ try:
         home.wait_for()
         assert '资源管理器' in page.locator('.sidebar').inner_text()
         assert page.evaluate('document.documentElement.lang') == 'zh-CN'
+
+        # 左侧固定竖向活动栏与精简入口（资源管理器 / 搜索 / Git / 扩展）。
+        activity = page.locator('.monaco-workbench .part.activitybar')
+        activity.wait_for(state='visible')
+        box = activity.bounding_box()
+        assert box and box['x'] < 5 and box['width'] < 65, f'unexpected activitybar box: {box}'
+        for icon in ['codicon-explorer-view-icon','codicon-search-view-icon','codicon-source-control-view-icon','codicon-extensions-view-icon']:
+            assert activity.locator('.' + icon).first.is_visible(), f'missing activity icon {icon}'
+        tb = page.locator('.monaco-workbench .part.titlebar').first
+        tb.wait_for(state='visible')
+        drag = page.evaluate("() => getComputedStyle(document.querySelector('.monaco-workbench .part.titlebar')).getPropertyValue('--app-region').trim()")
+        assert drag == 'drag', f'titlebar app-region expected drag, got {drag!r}'
+        tb_box = tb.bounding_box()
+        assert tb_box and abs(tb_box['y']) < 1, f'titlebar should stay at y=0 even with banner, got {tb_box}'
+        assert not page.locator('.part.sidebar .composite-bar .codicon-explorer-view-icon').first.is_visible()
+        print('ACTIVITYBAR OK')
         page.screenshot(path=repo / '.cache/home.png')
         tools = page.locator('.gles-tools')
         tools.get_by_role('button',name='切换侧栏').click()
@@ -57,6 +73,21 @@ try:
         tools.get_by_role('button',name='命令面板').click()
         page.wait_for_selector('.quick-input-widget input')
         page.keyboard.press('Escape')
+        for label in ['切换侧栏','切换面板','切换终端','切换深浅主题','命令面板']:
+            assert tools.get_by_role('button', name=label).is_visible(), f'titlebar tool missing: {label}'
+        print('TOOLS VISIBLE OK')
+        # 扩展视图可打开，搜索框与商店配置可用
+        activity.locator('.codicon-extensions-view-icon').first.click()
+        search_box = page.locator('.part.sidebar .extensions-search-container').first
+        search_box.wait_for(state='visible', timeout=18000)
+        assert search_box.locator('.suggest-input-container').count() == 1
+        search_box.click()
+        page.keyboard.type('markdown')
+        page.wait_for_timeout(400)
+        assert page.locator('.part.sidebar .suggest-input-placeholder').first.is_hidden(), 'extension search input did not accept text'
+        page.keyboard.press('Control+Shift+e')
+        row.wait_for()
+        print('EXT VIEW OK')
         home.get_by_role('button', name='转到文件').click()
         page.wait_for_selector('.quick-input-widget input')
         page.keyboard.press('Escape')
@@ -80,12 +111,22 @@ try:
         page.wait_for_selector('.workspace-trust-trusted')
         page.locator('.monaco-modal-editor-block .codicon-close').first.click()
         page.wait_for_timeout(1800)
+        panel = page.locator('.part.panel').first
+        panel_before = panel.is_visible()
+        tools.get_by_role('button', name='切换面板').click()
+        page.wait_for_timeout(1000)
+        assert panel.is_visible() != panel_before, 'panel toggle did not change visibility'
+        tools.get_by_role('button', name='切换面板').click()
+        page.wait_for_timeout(1000)
+        assert panel.is_visible() == panel_before, 'panel toggle did not restore visibility'
+        print('PANEL TOGGLE OK')
         row.dblclick()
         page.wait_for_selector('.editor .view-line')
         page.wait_for_timeout(1200)
         key.press('Control+a')
         key.type('const app = 2')
         page.emulate_media(color_scheme='dark')
+        page.wait_for_timeout(1500)
         page.wait_for_selector('.monaco-workbench.vs-dark')
         page.screenshot(path=repo / '.cache/edit-dark.png')
         page.emulate_media(color_scheme='light')
@@ -94,6 +135,15 @@ try:
         page.wait_for_timeout(1600)
         assert source.read_text().strip()=='const app = 2',source.read_text()
         print('SAVE OK')
+        # 顶栏主题开关在自动跟随主题验证之后测试，避免干扰 emulate_media 断言。
+        before_dark = page.evaluate("document.querySelector('.monaco-workbench').classList.contains('vs-dark')")
+        tools.get_by_role('button', name='切换深浅主题').click()
+        page.wait_for_timeout(1200)
+        after_dark = page.evaluate("document.querySelector('.monaco-workbench').classList.contains('vs-dark')")
+        assert before_dark != after_dark, 'theme toggle button did not switch theme'
+        tools.get_by_role('button', name='切换深浅主题').click()
+        page.wait_for_timeout(1200)
+        print('THEME TOGGLE OK')
         key.press('Control+Shift+g')
         page.wait_for_selector('.scm-view, .scm-viewlet, .scm-input')
         page.wait_for_timeout(1800)

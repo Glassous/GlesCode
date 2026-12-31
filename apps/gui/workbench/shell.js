@@ -27,11 +27,78 @@ function mount(commands) {
   if (!container) return;
   const tools = document.createElement('div');
   tools.className = 'gles-tools';
-  tools.append(button(['workbench.action.toggleSidebarVisibility','layout-sidebar-left','切换侧栏','Ctrl+B']),
-               button(actions[3]), button(['workbench.action.showCommands','keyboard','命令面板','Ctrl+Shift+P']));
+  function visibleQuickInput() {
+    for (const widget of document.querySelectorAll('.quick-input-widget')) {
+      const input = widget.querySelector('input');
+      if (input && widget.getBoundingClientRect().height > 0) return {widget, input};
+    }
+    return null;
+  }
+  async function pressEnterOnQuickInput(getInput, ready) {
+    for (let i = 0; i < 50; i++) {
+      await new Promise(r => setTimeout(r, 100));
+      const found = getInput();
+      if (found && ready(found)) {
+        found.input.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+        }));
+        return true;
+      }
+    }
+    return false;
+  }
+  function toggleTheme() {
+    // selectTheme 命令的 Promise 在选择器关闭后才返回，不能 await 它。
+    // 上游 toggleLightDarkThemes 在开启自动跟随主题时只弹设置提示，这里直接双击现代深/浅色行。
+    const dark = container.classList.contains('vs-dark');
+    const target = dark ? '现代浅色' : '现代深色';
+    Promise.resolve(commands.executeCommand('workbench.action.selectTheme')).catch(() => {});
+    const timer = setInterval(() => {
+      const found = visibleQuickInput();
+      if (!found) return;
+      const row = [...found.widget.querySelectorAll('.quick-input-list .monaco-list-row')]
+        .find(r => r.textContent.includes(target) && !r.textContent.includes('安装其他'));
+      if (row) {
+        clearInterval(timer);
+        const rect = row.getBoundingClientRect();
+        const opts = detail => ({ bubbles: true, cancelable: true, view: window, detail, button: 0, buttons: detail ? 1 : 0, clientX: rect.left + 10, clientY: rect.top + 10 });
+        const el = document.elementFromPoint(rect.left + 10, rect.top + 10) || row;
+        el.dispatchEvent(new MouseEvent('mousedown', opts(1)));
+        el.dispatchEvent(new MouseEvent('mouseup', opts(1)));
+        el.dispatchEvent(new MouseEvent('click', opts(1)));
+        el.dispatchEvent(new MouseEvent('mousedown', opts(2)));
+        el.dispatchEvent(new MouseEvent('mouseup', opts(2)));
+        el.dispatchEvent(new MouseEvent('click', opts(2)));
+        el.dispatchEvent(new MouseEvent('dblclick', opts(2)));
+      }
+    }, 150);
+    setTimeout(() => clearInterval(timer), 6000);
+  }
+  const themeAction = button(['workbench.action.toggleLightDarkThemes','color-mode','切换深浅主题','深/浅色']);
+  themeAction.onclick = () => toggleTheme();
+  tools.append(
+    button(['workbench.action.toggleSidebarVisibility','layout-sidebar-left','切换侧栏','Ctrl+B']),
+    button(['workbench.action.togglePanel','layout-panel','切换面板','Ctrl+J']),
+    button(['workbench.action.terminal.toggleTerminal','terminal','切换终端','Ctrl+`']),
+    themeAction,
+    button(['workbench.action.showCommands','keyboard','命令面板','Ctrl+Shift+P'])
+  );
   const title = container.querySelector('.part.titlebar .titlebar-right');
   title?.prepend(tools);
   document.documentElement.lang = 'zh-CN';
+
+  const openParam = new URLSearchParams(location.search).get('glesopen');
+  if (openParam) {
+    const clean = new URL(location.href);
+    clean.searchParams.delete('glesopen');
+    history.replaceState(null, '', clean.toString());
+    setTimeout(() => {
+      Promise.resolve(commands.executeCommand('workbench.action.quickOpen', openParam)).catch(() => {});
+      setTimeout(() => {
+        pressEnterOnQuickInput(visibleQuickInput, f => f.input.value.length > 0);
+      }, 500);
+    }, 1500);
+  }
 
   function decorate() {
     for (const area of container.querySelectorAll('.editor-group-watermark:not(.gles-ready)')) {

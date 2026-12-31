@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -25,14 +26,24 @@ var windowIcon []byte
 // Only integration-test builds capture the disposable fixture window.
 var smoke string
 
+// appVersion 由构建脚本通过 -ldflags -X 注入。
+var appVersion = "0.1.0"
+
 func main() {
+	_ = appVersion
 	mygo.App.SetName("GlesCode")
 	var job windows.Handle
 	mygo.App.WhenReady(func() {
+		arg := ""
+		for _, a := range os.Args[1:] {
+			if !strings.HasPrefix(a, "--") {
+				arg = a
+				break
+			}
+		}
 		folder := ""
-		if len(os.Args) == 2 {
-			folder = os.Args[1]
-		} else if len(os.Args) == 1 {
+		openFile := ""
+		if arg == "" {
 			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Directory: true, Title: "GlesCode · 打开项目文件夹"})
 			if err != nil {
 				fail(err)
@@ -43,22 +54,44 @@ func main() {
 				return
 			}
 			folder = paths[0]
-		}
-		stat, err := os.Stat(folder)
-		if err != nil || !stat.IsDir() {
-			fail(fmt.Errorf("请选择一个有效的项目文件夹"))
-			return
+		} else {
+			abs, err := filepath.Abs(arg)
+			if err != nil {
+				fail(err)
+				return
+			}
+			stat, err := os.Stat(abs)
+			if err != nil || (!stat.IsDir() && !stat.Mode().IsRegular()) {
+				fail(fmt.Errorf("请选择一个有效的项目文件夹或文件"))
+				return
+			}
+			if stat.IsDir() {
+				folder = abs
+			} else {
+				folder = filepath.Dir(abs)
+				openFile = filepath.ToSlash(abs)
+			}
 		}
 		folder, _ = filepath.Abs(folder)
-		address, handle, err := start(folder)
+		address, handle, err := start(folder, openFile)
 		if err != nil {
 			fail(err)
 			return
 		}
 		job = handle
-		w := mygo.NewWindow(mygo.WindowOptions{Width: 1280, Height: 820, Title: filepath.Base(folder) + " — GlesCode", URL: address, Page: mygo.PageOptions{Untrusted: true}})
-		_ = w.SetIcon(windowIcon)
 		origin, _ := url.Parse(address)
+		w := mygo.NewWindow(mygo.WindowOptions{
+			Width: 1280, Height: 820, MinWidth: 960, MinHeight: 600,
+			Title:           filepath.Base(folder) + " — GlesCode",
+			TitleBarStyle:   mygo.TitleBarHidden,
+			TitleBarHeight:  35,
+			BackgroundColor: "light-dark(#F0EFEA, #1D2129)",
+			StateKey:        "main",
+			URL:             address,
+			Page:            mygo.PageOptions{TrustedOrigins: []string{origin.Scheme + "://" + origin.Host}},
+		})
+		_ = w.SetIcon(windowIcon)
+		w.SetWindowButtonsTheme(mygo.ThemeSystem)
 		w.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
 			u, err := url.Parse(e.URL)
 			if err != nil || u.Scheme != origin.Scheme || u.Host != origin.Host {
@@ -95,7 +128,7 @@ func fail(err error) { alert(err); mygo.App.Quit() }
 
 var listenRE = regexp.MustCompile(`Extension host agent listening on ([0-9]+)`)
 
-func start(folder string) (string, windows.Handle, error) {
+func start(folder, openFile string) (string, windows.Handle, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", 0, err
@@ -164,7 +197,11 @@ func start(folder string) (string, windows.Handle, error) {
 			return "", 0, fmt.Errorf("Code OSS 服务启动失败，请检查安装文件")
 		}
 		ok = true
-		return "http://127.0.0.1:" + port + "/?tkn=" + token + "&folder=" + url.QueryEscape("/"+filepath.ToSlash(folder)), job, nil
+		u := "http://127.0.0.1:" + port + "/?tkn=" + token + "&folder=" + url.QueryEscape("/"+filepath.ToSlash(folder))
+		if openFile != "" {
+			u += "&glesopen=" + url.QueryEscape(openFile)
+		}
+		return u, job, nil
 	case <-time.After(25 * time.Second):
 		return "", 0, fmt.Errorf("Code OSS 服务启动超时")
 	}

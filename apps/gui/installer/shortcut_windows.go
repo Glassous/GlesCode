@@ -1,0 +1,89 @@
+package installer
+
+import (
+	"encoding/base64"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"unicode/utf16"
+
+	"golang.org/x/sys/windows"
+)
+
+func psQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func (s *System) desktopDir() (string, error) {
+	if s.DesktopDir != "" {
+		return s.DesktopDir, nil
+	}
+	out, err := powershell(`[Environment]::GetFolderPath('Desktop')`)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func powershell(script string) ([]byte, error) {
+	words := utf16.Encode([]rune(script))
+	buf := make([]byte, len(words)*2)
+	for i, w := range words {
+		buf[i*2] = byte(w)
+		buf[i*2+1] = byte(w >> 8)
+	}
+	enc := base64.StdEncoding.EncodeToString(buf)
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc)
+	cmd.SysProcAttr = &windows.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	return cmd.CombinedOutput()
+}
+
+func shortcutScript(pairs [][2]string, icon string) string {
+	var b strings.Builder
+	b.WriteString("$ErrorActionPreference='Stop'; $ws=New-Object -ComObject WScript.Shell; ")
+	for _, p := range pairs {
+		fmt.Fprintf(&b, "$l=$ws.CreateShortcut(%s); $l.TargetPath=%s; $l.WorkingDirectory=%s; $l.IconLocation=%s; $l.Description='GlesCode 代码编辑器'; $l.Save(); ",
+			psQuote(p[0]), psQuote(p[1]), psQuote(filepath.Dir(p[1])), psQuote(icon))
+	}
+	return b.String()
+}
+
+func (s *System) applyShortcuts(opts Options, dir string) error {
+	exe := filepath.Join(dir, AppName+".exe")
+	uninst := filepath.Join(dir, "Uninstall.exe")
+	icon := exe + ",0"
+	startDir := s.startMenuDir()
+	if err := os.MkdirAll(startDir, 0700); err != nil {
+		return err
+	}
+	desk, err := s.desktopDir()
+	if err != nil || desk == "" {
+		return fmt.Errorf("获取桌面目录失败：%w", err)
+	}
+	if err := os.MkdirAll(desk, 0700); err != nil {
+		return err
+	}
+	pairs := [][2]string{
+		{filepath.Join(startDir, "GlesCode.lnk"), exe},
+		{filepath.Join(startDir, "卸载 GlesCode.lnk"), uninst},
+	}
+	deskLink := filepath.Join(desk, AppName+".lnk")
+	if opts.DesktopShortcut {
+		pairs = append(pairs, [2]string{deskLink, exe})
+	} else {
+		_ = os.Remove(deskLink)
+	}
+	if out, err := powershell(shortcutScript(pairs, icon)); err != nil {
+		return fmt.Errorf("创建快捷方式失败：%w（%s）", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (s *System) removeShortcuts() {
+	_ = os.RemoveAll(s.startMenuDir())
+	if desk, err := s.desktopDir(); err == nil && desk != "" {
+		_ = os.Remove(filepath.Join(desk, AppName+".lnk"))
+	}
+}
