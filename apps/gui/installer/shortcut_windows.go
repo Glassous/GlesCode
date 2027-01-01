@@ -65,9 +65,21 @@ func (s *System) applyShortcuts(opts Options, dir string) error {
 	if err := os.MkdirAll(desk, 0700); err != nil {
 		return err
 	}
+	// WScript.Shell 在非中文 Windows 代码页上可能无法直接保存中文文件名。
+	// 先生成 ASCII 名称的临时快捷方式，再通过 Go 的 Unicode 文件 API 重命名。
+	tmp, err := os.CreateTemp(startDir, "gles-uninstall-*.lnk")
+	if err != nil {
+		return err
+	}
+	tmpLink := tmp.Name()
+	_ = tmp.Close()
+	defer os.Remove(tmpLink)
+	if err := os.Remove(tmpLink); err != nil {
+		return err
+	}
 	pairs := [][2]string{
 		{filepath.Join(startDir, "GlesCode.lnk"), exe},
-		{filepath.Join(startDir, "卸载 GlesCode.lnk"), uninst},
+		{tmpLink, uninst},
 	}
 	deskLink := filepath.Join(desk, AppName+".lnk")
 	if opts.DesktopShortcut {
@@ -77,6 +89,9 @@ func (s *System) applyShortcuts(opts Options, dir string) error {
 	}
 	if out, err := powershell(shortcutScript(pairs, icon)); err != nil {
 		return fmt.Errorf("创建快捷方式失败：%w（%s）", err, strings.TrimSpace(string(out)))
+	}
+	if err := os.Rename(tmpLink, filepath.Join(startDir, "卸载 GlesCode.lnk")); err != nil {
+		return fmt.Errorf("重命名卸载快捷方式失败：%w", err)
 	}
 	return nil
 }
