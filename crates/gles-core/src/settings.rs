@@ -27,6 +27,7 @@ pub struct AppSettings {
     pub window_height: f32,
     pub sidebar_width: f32,
     pub panel_height: f32,
+    pub terminal_list_width: f32,
     pub recent_folders: Vec<String>,
 }
 
@@ -50,6 +51,7 @@ impl Default for AppSettings {
             window_height: 820.0,
             sidebar_width: 260.0,
             panel_height: 240.0,
+            terminal_list_width: 176.0,
             recent_folders: Vec::new(),
         }
     }

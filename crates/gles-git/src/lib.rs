@@ -40,9 +40,32 @@ pub struct FileChange {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitEntry {
+    pub hash: String,
     pub short_hash: String,
+    pub parents: Vec<String>,
+    pub refs: Vec<String>,
     pub summary: String,
     pub author: String,
+    pub relative_date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitFileChange {
+    pub rel_path: String,
+    pub kind: ChangeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchEntry {
+    pub name: String,
+    pub is_current: bool,
+    pub upstream: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashEntry {
+    pub index: usize,
+    pub message: String,
     pub relative_date: String,
 }
 
@@ -50,8 +73,15 @@ pub struct CommitEntry {
 pub struct RepoStatus {
     pub repo_root: Option<PathBuf>,
     pub branch: String,
+    pub upstream: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub has_remote: bool,
+    pub conflicted: Vec<FileChange>,
     pub staged: Vec<FileChange>,
     pub unstaged: Vec<FileChange>,
+    pub branches: Vec<BranchEntry>,
+    pub stashes: Vec<StashEntry>,
     pub commits: Vec<CommitEntry>,
 }
 
@@ -82,14 +112,55 @@ pub fn discover_repo_root(dir: &Path) -> Option<PathBuf> {
         .map(|s| PathBuf::from(s.trim()))
 }
 
+pub fn init_repo(dir: &Path) -> Result<PathBuf> {
+    run_git(dir, &["init"])?;
+    Ok(discover_repo_root(dir).unwrap_or_else(|| dir.to_path_buf()))
+}
+
 pub fn read_status(workspace: &Path) -> RepoStatus {
     let Some(root) = discover_repo_root(workspace) else {
         return RepoStatus::default();
     };
     let branch = run_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "HEAD".to_string());
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed == "HEAD" {
+                run_git(&root, &["rev-parse", "--short", "HEAD"])
+                    .map(|h| format!("HEAD@{}", h.trim()))
+                    .unwrap_or_else(|_| "HEAD".to_string())
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .unwrap_or_else(|_| "main".to_string());
 
+    let upstream = run_git(
+        &root,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    let (ahead, behind) = if upstream.is_some() {
+        run_git(&root, &["rev-list", "--left-right", "--count", "HEAD...@{u}"])
+            .ok()
+            .and_then(|s| {
+                let mut parts = s.split_whitespace();
+                let a = parts.next()?.parse::<usize>().ok()?;
+                let b = parts.next()?.parse::<usize>().ok()?;
+                Some((a, b))
+            })
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+
+    let has_remote = run_git(&root, &["remote"])
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    let mut conflicted = Vec::new();
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
 
@@ -117,8 +188,8 @@ pub fn read_status(workspace: &Path) -> RepoStatus {
                 });
                 continue;
             }
-            if x == 'U' || y == 'U' {
-                unstaged.push(FileChange {
+            if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
+                conflicted.push(FileChange {
                     rel_path,
                     staged: false,
                     kind: ChangeKind::Conflicted,
@@ -142,12 +213,22 @@ pub fn read_status(workspace: &Path) -> RepoStatus {
         }
     }
 
-    let commits = read_commit_history(&root, 25).unwrap_or_default();
+    let branches = list_branches(&root).unwrap_or_default();
+    let stashes = list_stashes(&root).unwrap_or_default();
+    let commits = read_commit_history(&root, 40).unwrap_or_default();
+
     RepoStatus {
         repo_root: Some(root),
         branch,
+        upstream,
+        ahead,
+        behind,
+        has_remote,
+        conflicted,
         staged,
         unstaged,
+        branches,
+        stashes,
         commits,
     }
 }
@@ -156,8 +237,9 @@ fn parse_kind(ch: char) -> ChangeKind {
     match ch {
         'A' => ChangeKind::Added,
         'D' => ChangeKind::Deleted,
-        'R' => ChangeKind::Renamed,
+        'R' | 'C' => ChangeKind::Renamed,
         'U' => ChangeKind::Conflicted,
+        '?' => ChangeKind::Untracked,
         _ => ChangeKind::Modified,
     }
 }
@@ -191,6 +273,8 @@ pub fn discard_file(repo_root: &Path, rel_path: &str, untracked: bool) -> Result
         let target = repo_root.join(rel_path);
         if target.is_file() {
             fs::remove_file(target)?;
+        } else if target.is_dir() {
+            fs::remove_dir_all(target)?;
         }
     } else {
         run_git(repo_root, &["checkout", "--", rel_path])?;
@@ -198,33 +282,210 @@ pub fn discard_file(repo_root: &Path, rel_path: &str, untracked: bool) -> Result
     Ok(())
 }
 
+pub fn discard_all(repo_root: &Path) -> Result<()> {
+    let _ = run_git(repo_root, &["checkout", "--", "."]);
+    let _ = run_git(repo_root, &["clean", "-fd"]);
+    Ok(())
+}
+
 pub fn commit(repo_root: &Path, message: &str) -> Result<String> {
+    commit_with_options(repo_root, message, false)
+}
+
+pub fn commit_with_options(repo_root: &Path, message: &str, amend: bool) -> Result<String> {
     let msg = message.trim();
+    if amend && msg.is_empty() {
+        return run_git(repo_root, &["commit", "--amend", "--no-edit"]);
+    }
     if msg.is_empty() {
         bail!("请输入提交说明");
     }
-    run_git(repo_root, &["commit", "-m", msg])
+    if amend {
+        run_git(repo_root, &["commit", "--amend", "-m", msg])
+    } else {
+        run_git(repo_root, &["commit", "-m", msg])
+    }
+}
+
+pub fn fetch(repo_root: &Path) -> Result<String> {
+    run_git(repo_root, &["fetch", "--all", "--prune"])
+}
+
+pub fn pull(repo_root: &Path) -> Result<String> {
+    run_git(repo_root, &["pull"])
+}
+
+pub fn push(repo_root: &Path) -> Result<String> {
+    if run_git(repo_root, &["push"]).is_ok() {
+        return Ok("推送成功".to_string());
+    }
+    let branch = run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if !branch.is_empty() && branch != "HEAD" {
+        run_git(repo_root, &["push", "-u", "origin", &branch])
+    } else {
+        run_git(repo_root, &["push"])
+    }
+}
+
+pub fn sync(repo_root: &Path) -> Result<String> {
+    let _ = pull(repo_root)?;
+    push(repo_root)
+}
+
+pub fn list_branches(repo_root: &Path) -> Result<Vec<BranchEntry>> {
+    let out = run_git(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)%09%(HEAD)%09%(upstream:short)",
+            "refs/heads",
+        ],
+    )?;
+    let mut list = Vec::new();
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 3 {
+            let upstream = parts[2].trim();
+            list.push(BranchEntry {
+                name: parts[0].trim().to_string(),
+                is_current: parts[1].trim() == "*",
+                upstream: (!upstream.is_empty()).then(|| upstream.to_string()),
+            });
+        }
+    }
+    Ok(list)
+}
+
+pub fn create_branch(repo_root: &Path, name: &str) -> Result<()> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        bail!("请输入分支名称");
+    }
+    run_git(repo_root, &["checkout", "-b", clean])?;
+    Ok(())
+}
+
+pub fn checkout_branch(repo_root: &Path, name: &str) -> Result<()> {
+    run_git(repo_root, &["checkout", name.trim()])?;
+    Ok(())
+}
+
+pub fn list_stashes(repo_root: &Path) -> Result<Vec<StashEntry>> {
+    let out = run_git(repo_root, &["stash", "list", "--format=%gd%x1f%s%x1f%ar"])?;
+    let mut list = Vec::new();
+    for (idx, line) in out.lines().enumerate() {
+        let parts: Vec<&str> = line.split('\x1f').collect();
+        if parts.len() >= 3 {
+            list.push(StashEntry {
+                index: idx,
+                message: parts[1].trim().to_string(),
+                relative_date: parts[2].trim().to_string(),
+            });
+        }
+    }
+    Ok(list)
+}
+
+pub fn stash_save(repo_root: &Path, message: &str) -> Result<()> {
+    let msg = message.trim();
+    if msg.is_empty() {
+        run_git(repo_root, &["stash", "push", "-u"])?;
+    } else {
+        run_git(repo_root, &["stash", "push", "-u", "-m", msg])?;
+    }
+    Ok(())
+}
+
+pub fn stash_pop(repo_root: &Path, index: usize) -> Result<()> {
+    let spec = format!("stash@{{{index}}}");
+    run_git(repo_root, &["stash", "pop", &spec])?;
+    Ok(())
+}
+
+pub fn stash_apply(repo_root: &Path, index: usize) -> Result<()> {
+    let spec = format!("stash@{{{index}}}");
+    run_git(repo_root, &["stash", "apply", &spec])?;
+    Ok(())
+}
+
+pub fn stash_drop(repo_root: &Path, index: usize) -> Result<()> {
+    let spec = format!("stash@{{{index}}}");
+    run_git(repo_root, &["stash", "drop", &spec])?;
+    Ok(())
 }
 
 pub fn read_commit_history(repo_root: &Path, limit: usize) -> Result<Vec<CommitEntry>> {
     let limit_arg = format!("-n{limit}");
     let out = run_git(
         repo_root,
-        &["log", &limit_arg, "--format=%h%x1f%s%x1f%an%x1f%ar"],
+        &[
+            "log",
+            &limit_arg,
+            "--format=%H%x1f%h%x1f%P%x1f%D%x1f%s%x1f%an%x1f%ar",
+        ],
     )?;
     let mut list = Vec::new();
     for line in out.lines() {
         let parts: Vec<&str> = line.split('\x1f').collect();
-        if parts.len() >= 4 {
+        if parts.len() >= 7 {
+            let parents = parts[2]
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>();
+            let refs = parts[3]
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
             list.push(CommitEntry {
-                short_hash: parts[0].to_string(),
-                summary: parts[1].to_string(),
-                author: parts[2].to_string(),
-                relative_date: parts[3].to_string(),
+                hash: parts[0].to_string(),
+                short_hash: parts[1].to_string(),
+                parents,
+                refs,
+                summary: parts[4].to_string(),
+                author: parts[5].to_string(),
+                relative_date: parts[6].to_string(),
             });
         }
     }
     Ok(list)
+}
+
+pub fn commit_files(repo_root: &Path, hash: &str) -> Result<Vec<CommitFileChange>> {
+    let out = run_git(
+        repo_root,
+        &["diff-tree", "--no-commit-id", "--name-status", "-r", hash],
+    )?;
+    let mut list = Vec::new();
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 2 {
+            let status_ch = parts[0].chars().next().unwrap_or('M');
+            let rel_path = parts.last().copied().unwrap_or(parts[1]).to_string();
+            list.push(CommitFileChange {
+                rel_path,
+                kind: parse_kind(status_ch),
+            });
+        }
+    }
+    Ok(list)
+}
+
+pub fn commit_file_diff(repo_root: &Path, hash: &str, rel_path: &str) -> Result<FileDiff> {
+    let parent_spec = format!("{hash}^:{rel_path}");
+    let cur_spec = format!("{hash}:{rel_path}");
+    let short = &hash[..hash.len().min(7)];
+    let old_text = run_git(repo_root, &["show", &parent_spec]).unwrap_or_default();
+    let new_text = run_git(repo_root, &["show", &cur_spec]).unwrap_or_default();
+    Ok(compute_diff(
+        rel_path,
+        &format!("{short}^"),
+        short,
+        &old_text,
+        &new_text,
+    ))
 }
 
 pub fn file_diff(repo_root: &Path, rel_path: &str, staged: bool) -> Result<FileDiff> {
@@ -260,14 +521,20 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    #[test]
-    fn git_status_diff_stage_and_commit_in_temp_repo() {
+    fn setup_temp_repo() -> tempfile::TempDir {
         let tmp = tempdir().unwrap();
         let repo = tmp.path();
-        run_git(repo, &["init", "-q"]).unwrap();
+        init_repo(repo).unwrap();
         run_git(repo, &["config", "user.name", "GlesCode Test"]).unwrap();
         run_git(repo, &["config", "user.email", "test@example.invalid"]).unwrap();
         run_git(repo, &["config", "commit.gpgsign", "false"]).unwrap();
+        tmp
+    }
+
+    #[test]
+    fn git_status_diff_stage_and_commit_in_temp_repo() {
+        let tmp = setup_temp_repo();
+        let repo = tmp.path();
 
         let file = repo.join("main.ts");
         fs::write(&file, "const app = 1;\n").unwrap();
@@ -290,5 +557,48 @@ mod tests {
         assert!(st2.staged.is_empty());
         assert!(st2.unstaged.is_empty());
         assert_eq!(st2.commits[0].summary, "preview test");
+
+        // 测试提交文件列表与提交 Diff
+        let files = commit_files(repo, &st2.commits[0].hash).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel_path, "main.ts");
+        let cdiff = commit_file_diff(repo, &st2.commits[0].hash, "main.ts").unwrap();
+        assert_eq!(cdiff.additions, 1);
+        assert_eq!(cdiff.deletions, 1);
+    }
+
+    #[test]
+    fn git_branch_amend_stash_and_discard_in_temp_repo() {
+        let tmp = setup_temp_repo();
+        let repo = tmp.path();
+        let file = repo.join("app.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+        stage_all(repo).unwrap();
+        commit(repo, "initial").unwrap();
+
+        // 追加提交 Amend
+        commit_with_options(repo, "initial amended", true).unwrap();
+        let st = read_status(repo);
+        assert_eq!(st.commits[0].summary, "initial amended");
+
+        // 创建并切换分支
+        let orig_branch = st.branch.clone();
+        create_branch(repo, "feat/ui").unwrap();
+        assert_eq!(read_status(repo).branch, "feat/ui");
+        assert!(list_branches(repo).unwrap().len() >= 2);
+        checkout_branch(repo, &orig_branch).unwrap();
+        assert_eq!(read_status(repo).branch, orig_branch);
+
+        // 储藏与弹出
+        fs::write(&file, "fn main() { println!(\"stash\"); }\n").unwrap();
+        stash_save(repo, "wip").unwrap();
+        assert!(read_status(repo).unstaged.is_empty());
+        assert_eq!(list_stashes(repo).unwrap().len(), 1);
+        stash_pop(repo, 0).unwrap();
+        assert_eq!(read_status(repo).unstaged.len(), 1);
+
+        // 放弃更改
+        discard_file(repo, "app.rs", false).unwrap();
+        assert!(read_status(repo).unstaged.is_empty());
     }
 }

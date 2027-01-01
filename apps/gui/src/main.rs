@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use gles_core::cli::LaunchArgs;
+use glescode_gui::icons::GlesAssetSource;
 use glescode_gui::win32_util::{ProcessJobGuard, show_error_dialog};
 use glescode_gui::workbench::GlesWorkbench;
 use gpui::{
@@ -23,7 +24,9 @@ fn main() {
     let smoke_out = args.smoke_screenshot.clone();
     let initial_title = gles_core::window_title(args.folder.as_deref());
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application()
+        .with_assets(GlesAssetSource)
+        .run(move |cx: &mut App| {
         gpui_component::init(cx);
 
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);

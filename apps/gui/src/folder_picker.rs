@@ -9,6 +9,7 @@ use gpui::prelude::*;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div, px};
 use gpui_component::input::{Input, InputEvent, InputState};
 
+use crate::icons::{GlesIcon, gles_icon};
 use crate::theme::{to_hsla, to_hsla_alpha};
 use crate::win32_util::{QuickPlace, is_hidden_entry, local_drives, quick_places};
 
@@ -471,7 +472,7 @@ impl Render for FolderPickerView {
                                     .text_color(muted)
                                     .hover(|s| s.bg(hover_bg).text_color(text))
                                     .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)))
-                                    .child("✕"),
+                                    .child(gles_icon(GlesIcon::Close, 13.0)),
                             ),
                     )
                     .child(
@@ -479,15 +480,60 @@ impl Render for FolderPickerView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(nav_btn("fp-back", "←", self.can_go_back()).on_click(
-                                cx.listener(|this, _, window, cx| this.go_back(window, cx)),
-                            ))
-                            .child(nav_btn("fp-fwd", "→", self.can_go_forward()).on_click(
-                                cx.listener(|this, _, window, cx| this.go_forward(window, cx)),
-                            ))
-                            .child(nav_btn("fp-up", "↑", self.can_go_up()).on_click(
-                                cx.listener(|this, _, window, cx| this.go_up(window, cx)),
-                            ))
+                            .child(
+                                div()
+                                    .id("fp-back")
+                                    .w(px(28.0))
+                                    .h(px(26.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(if self.can_go_back() { text } else { muted })
+                                    .cursor_pointer()
+                                    .when(self.can_go_back(), |d| d.hover(|s| s.bg(hover_bg)))
+                                    .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx)))
+                                    .child(gles_icon(GlesIcon::ArrowLeft, 13.0)),
+                            )
+                            .child(
+                                div()
+                                    .id("fp-fwd")
+                                    .w(px(28.0))
+                                    .h(px(26.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(if self.can_go_forward() { text } else { muted })
+                                    .cursor_pointer()
+                                    .when(self.can_go_forward(), |d| d.hover(|s| s.bg(hover_bg)))
+                                    .on_click(cx.listener(|this, _, window, cx| this.go_forward(window, cx)))
+                                    .child(gles_icon(GlesIcon::ArrowRight, 13.0)),
+                            )
+                            .child(
+                                div()
+                                    .id("fp-up")
+                                    .w(px(28.0))
+                                    .h(px(26.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(if self.can_go_up() { text } else { muted })
+                                    .cursor_pointer()
+                                    .when(self.can_go_up(), |d| d.hover(|s| s.bg(hover_bg)))
+                                    .on_click(cx.listener(|this, _, window, cx| this.go_up(window, cx)))
+                                    .child(gles_icon(GlesIcon::ArrowUp, 13.0)),
+                            )
                             .child(nav_btn("fp-refresh", "刷新", true).on_click(
                                 cx.listener(|this, _, _window, cx| {
                                     this.reload(cx);
@@ -530,7 +576,13 @@ impl Render for FolderPickerView {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .when(i > 0, |d| d.child(div().text_xs().text_color(muted).child("›")))
+                                    .when(i > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .text_color(muted)
+                                                .child(gles_icon(GlesIcon::ChevronRight, 11.0)),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id(("fp-crumb", i))
@@ -661,7 +713,6 @@ impl Render for FolderPickerView {
                                 let selected = self.selected_idx == Some(idx);
                                 let path = entry.path.clone();
                                 let is_dir = entry.is_dir;
-                                let glyph = if is_dir { "📁" } else { "📄" };
                                 div()
                                     .id(("fp-row", idx))
                                     .px_3()
@@ -692,7 +743,16 @@ impl Render for FolderPickerView {
                                             .flex()
                                             .items_center()
                                             .gap_2()
-                                            .child(div().text_xs().child(glyph))
+                                            .child(div().text_color(if is_dir { accent } else { muted }).child(
+                                                gles_icon(
+                                                    if is_dir {
+                                                        GlesIcon::Folder
+                                                    } else {
+                                                        GlesIcon::File
+                                                    },
+                                                    14.0,
+                                                ),
+                                            ))
                                             .child(
                                                 div()
                                                     .text_sm()
@@ -750,7 +810,14 @@ impl Render for FolderPickerView {
                                         this.reload(cx);
                                         cx.notify();
                                     }))
-                                    .child(if self.show_hidden { "☑" } else { "☐" })
+                                    .child(div().text_color(accent).child(gles_icon(
+                                        if self.show_hidden {
+                                            GlesIcon::CheckSquare
+                                        } else {
+                                            GlesIcon::SquareUnchecked
+                                        },
+                                        14.0,
+                                    )))
                                     .child("显示隐藏项目"),
                             )
                             .child(

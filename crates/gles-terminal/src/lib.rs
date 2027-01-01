@@ -1,19 +1,99 @@
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::Config as TermConfig;
 use alacritty_terminal::term::cell::Flags as CellFlags;
-use alacritty_terminal::term::Term;
+use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellProfile {
+    pub id: String,
+    pub label: String,
+    pub executable: String,
+    pub args: Vec<String>,
+}
+
+/// 探测当前 Windows 环境下可用的终端 Shell 配置（对齐 VS Code）。
+pub fn available_shells() -> Vec<ShellProfile> {
+    let mut shells = Vec::new();
+
+    if command_exists("powershell.exe") {
+        shells.push(ShellProfile {
+            id: "powershell".to_string(),
+            label: "Windows PowerShell".to_string(),
+            executable: "powershell.exe".to_string(),
+            args: vec!["-NoLogo".to_string()],
+        });
+    }
+
+    if command_exists("pwsh.exe") {
+        shells.push(ShellProfile {
+            id: "pwsh".to_string(),
+            label: "PowerShell 7".to_string(),
+            executable: "pwsh.exe".to_string(),
+            args: vec!["-NoLogo".to_string()],
+        });
+    }
+
+    if command_exists("cmd.exe") {
+        shells.push(ShellProfile {
+            id: "cmd".to_string(),
+            label: "Command Prompt".to_string(),
+            executable: "cmd.exe".to_string(),
+            args: Vec::new(),
+        });
+    }
+
+    let git_bash_candidates = [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+    ];
+    for candidate in git_bash_candidates {
+        if Path::new(candidate).is_file() {
+            shells.push(ShellProfile {
+                id: "git-bash".to_string(),
+                label: "Git Bash".to_string(),
+                executable: candidate.to_string(),
+                args: vec!["--login".to_string(), "-i".to_string()],
+            });
+            break;
+        }
+    }
+
+    if shells.is_empty() {
+        shells.push(ShellProfile {
+            id: "powershell".to_string(),
+            label: "Windows PowerShell".to_string(),
+            executable: "powershell.exe".to_string(),
+            args: vec!["-NoLogo".to_string()],
+        });
+    }
+    shells
+}
+
+fn command_exists(exe: &str) -> bool {
+    let p = Path::new(exe);
+    if p.is_absolute() {
+        return p.is_file();
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if dir.join(exe).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalRgb {
@@ -41,6 +121,7 @@ pub struct TerminalSnapshot {
     pub rows: usize,
     pub cursor_row: usize,
     pub cursor_col: usize,
+    pub display_offset: usize,
     pub lines: Vec<TerminalLineSnapshot>,
     pub exited: bool,
 }
@@ -87,10 +168,30 @@ pub struct TerminalSession {
     exited: Arc<AtomicBool>,
     cols: Mutex<usize>,
     rows: Mutex<usize>,
+    pub cwd: PathBuf,
+    pub shell: String,
 }
 
 impl TerminalSession {
     pub fn spawn(shell: &str, cwd: &Path, cols: u16, rows: u16) -> Result<Self> {
+        let lower = shell.to_ascii_lowercase();
+        let args: &[&str] = if lower.contains("powershell") || lower.contains("pwsh") {
+            &["-NoLogo"]
+        } else if lower.ends_with("bash.exe") || lower == "bash" {
+            &["--login", "-i"]
+        } else {
+            &[]
+        };
+        Self::spawn_with_args(shell, args, cwd, cols, rows)
+    }
+
+    pub fn spawn_with_args(
+        shell: &str,
+        args: &[&str],
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self> {
         let pty_system = native_pty_system();
         let size = PtySize {
             rows: rows.max(4),
@@ -103,8 +204,8 @@ impl TerminalSession {
             .context("创建 Windows ConPTY 会话失败")?;
 
         let mut cmd = CommandBuilder::new(shell);
-        if shell.to_ascii_lowercase().contains("powershell") || shell.eq_ignore_ascii_case("pwsh") {
-            cmd.arg("-NoLogo");
+        for arg in args {
+            cmd.arg(arg);
         }
         cmd.cwd(cwd);
 
@@ -114,7 +215,10 @@ impl TerminalSession {
             .with_context(|| format!("启动终端 Shell 失败: {shell}"))?;
         drop(pair.slave);
 
-        let mut reader = pair.master.try_clone_reader().context("获取 PTY 读取端失败")?;
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .context("获取 PTY 读取端失败")?;
         let writer = Arc::new(Mutex::new(
             pair.master.take_writer().context("获取 PTY 写入端失败")?,
         ));
@@ -126,11 +230,11 @@ impl TerminalSession {
         let proxy = PtyEventProxy {
             writer: Arc::clone(&writer),
         };
-        let term = Arc::new(Mutex::new(Term::new(
-            TermConfig::default(),
-            &dims,
-            proxy,
-        )));
+        let config = TermConfig {
+            scrolling_history: 4000,
+            ..Default::default()
+        };
+        let term = Arc::new(Mutex::new(Term::new(config, &dims, proxy)));
         let exited = Arc::new(AtomicBool::new(false));
 
         let term_bg = Arc::clone(&term);
@@ -160,6 +264,8 @@ impl TerminalSession {
             exited,
             cols: Mutex::new(size.cols as usize),
             rows: Mutex::new(size.rows as usize),
+            cwd: cwd.to_path_buf(),
+            shell: shell.to_string(),
         })
     }
 
@@ -172,6 +278,20 @@ impl TerminalSession {
 
     pub fn write_str(&self, text: &str) -> Result<()> {
         self.write_bytes(text.as_bytes())
+    }
+
+    pub fn scroll_lines(&self, delta: i32) {
+        self.term.lock().scroll_display(Scroll::Delta(delta));
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        self.term.lock().scroll_display(Scroll::Bottom);
+    }
+
+    pub fn clear_screen(&self) {
+        // 清空回滚缓冲区并向 Shell 发送 Ctrl+L / 清屏序列。
+        self.term.lock().scroll_display(Scroll::Bottom);
+        let _ = self.write_bytes(b"\x0c");
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
@@ -208,10 +328,12 @@ impl TerminalSession {
         let rows = grid.screen_lines();
         let cols = grid.columns();
         let cursor = grid.cursor.point;
+        let display_offset = grid.display_offset();
+        let offset = display_offset as i32;
 
         let mut lines = Vec::with_capacity(rows);
         for row_idx in 0..rows {
-            let line = Line(row_idx as i32);
+            let line = Line(row_idx as i32 - offset);
             let mut spans: Vec<TerminalSpan> = Vec::new();
             for col_idx in 0..cols {
                 let cell = &grid[line][Column(col_idx)];
@@ -239,7 +361,6 @@ impl TerminalSession {
                     });
                 }
             }
-            // 修剪行尾默认空格以减少渲染开销。
             while let Some(last) = spans.last_mut() {
                 if last.bg.is_none() {
                     let trimmed = last.text.trim_end_matches(' ');
@@ -261,6 +382,7 @@ impl TerminalSession {
             rows,
             cursor_row: cursor.line.0.max(0) as usize,
             cursor_col: cursor.column.0,
+            display_offset,
             lines,
             exited: self.is_exited(),
         }
@@ -353,12 +475,17 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn detects_available_shells() {
+        let shells = available_shells();
+        assert!(!shells.is_empty());
+    }
+
+    #[test]
     fn spawns_conpty_and_executes_command_in_temp_dir() {
         let dir = tempdir().unwrap();
         let out_file = dir.path().join("pty-out.txt");
         let session = TerminalSession::spawn("powershell.exe", dir.path(), 100, 30).unwrap();
 
-        // 等待 PowerShell 提示符在 ConPTY 中就绪再输入命令。
         let prompt_deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < prompt_deadline {
             let snap = session.snapshot(true);
@@ -385,6 +512,10 @@ mod tests {
                 let snap = session.snapshot(true);
                 assert_eq!(snap.cols, 100);
                 assert_eq!(snap.rows, 30);
+                session.resize(80, 20).unwrap();
+                let snap2 = session.snapshot(true);
+                assert_eq!(snap2.cols, 80);
+                assert_eq!(snap2.rows, 20);
                 session.kill();
                 return;
             }

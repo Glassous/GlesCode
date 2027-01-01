@@ -9,17 +9,24 @@ use gles_core::theme::{GlesPalette, ThemeMode};
 use gles_core::trust::WorkspaceTrustStore;
 use gles_editor::{Document, FindOptions};
 use gles_extensions::{ExtensionManager, InstalledExtension, RegistryExtension, search_zed_registry};
-use gles_git::{FileDiff, RepoStatus};
+use gles_git::{CommitFileChange, FileDiff, RepoStatus};
 use gles_search::{FileSearchHit, SearchHit, SearchOptions};
+use gles_terminal::{ShellProfile, available_shells};
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div, px};
+use gpui::{
+    App, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Window, WindowControlArea, div,
+    px,
+};
+use gpui_component::InteractiveElementExt;
 use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState};
 
 use crate::diff_view::render_diff_view;
 use crate::folder_picker::{FolderPickerView, PickMode};
+use crate::icons::{GlesIcon, gles_icon};
 use crate::terminal_view::TerminalView;
 use crate::theme::{apply_palette_to_component_theme, to_hsla, to_hsla_alpha};
-use crate::win32_util::is_system_dark_mode;
+use crate::win32_util::{is_system_dark_mode, is_window_maximized, toggle_window_maximize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTab {
@@ -35,6 +42,28 @@ enum PaletteOverlayMode {
     QuickOpen,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragKind {
+    SidebarWidth,
+    PanelHeight,
+    TerminalListWidth,
+    TerminalSplit { group_idx: usize, left_idx: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveDrag {
+    kind: DragKind,
+    start_x: f32,
+    start_y: f32,
+    initial_value: f32,
+}
+
+struct TerminalGroup {
+    id: usize,
+    panes: Vec<Entity<TerminalView>>,
+    ratios: Vec<f32>,
+}
+
 enum OpenTabKind {
     Code {
         doc: Document,
@@ -43,6 +72,11 @@ enum OpenTabKind {
     Diff {
         rel_path: String,
         staged: bool,
+        diff: FileDiff,
+    },
+    CommitDiff {
+        hash: String,
+        rel_path: String,
         diff: FileDiff,
     },
     Settings,
@@ -67,6 +101,14 @@ impl OpenTab {
                 } else {
                     format!("{name} (更改对比)")
                 }
+            }
+            OpenTabKind::CommitDiff { hash, rel_path, .. } => {
+                let name = Path::new(rel_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(rel_path);
+                let short = &hash[..hash.len().min(7)];
+                format!("{name} ({short})")
             }
             OpenTabKind::Settings => "设置与工作区信任".to_string(),
         }
@@ -93,9 +135,9 @@ pub struct GlesWorkbench {
     trust_store: WorkspaceTrustStore,
     ext_manager: ExtensionManager,
     system_dark: bool,
-    palette: GlesPalette,
+    pub(crate) palette: GlesPalette,
 
-    workspace_root: Option<PathBuf>,
+    pub(crate) workspace_root: Option<PathBuf>,
     workspace_trusted: bool,
     trust_modal_open: bool,
     restricted_banner_dismissed: bool,
@@ -103,6 +145,8 @@ pub struct GlesWorkbench {
     active_sidebar: SidebarTab,
     sidebar_visible: bool,
     panel_visible: bool,
+    panel_maximized: bool,
+    drag_state: Option<ActiveDrag>,
 
     expanded_dirs: BTreeSet<PathBuf>,
     tree_rows: Vec<TreeRow>,
@@ -115,9 +159,17 @@ pub struct GlesWorkbench {
     search_hits: Vec<SearchHit>,
     search_status: Option<String>,
 
-    git_status: RepoStatus,
-    commit_input: Entity<InputState>,
-    show_commit_history: bool,
+    pub(crate) git_status: RepoStatus,
+    pub(crate) commit_input: Entity<InputState>,
+    pub(crate) show_commit_history: bool,
+    pub(crate) scm_staged_expanded: bool,
+    pub(crate) scm_changes_expanded: bool,
+    pub(crate) scm_stashes_expanded: bool,
+    pub(crate) commit_menu_open: bool,
+    pub(crate) branch_picker_open: bool,
+    pub(crate) new_branch_input: Entity<InputState>,
+    pub(crate) expanded_commit_hash: Option<String>,
+    pub(crate) expanded_commit_files: Vec<CommitFileChange>,
 
     ext_search_input: Entity<InputState>,
     installed_exts: Vec<InstalledExtension>,
@@ -134,7 +186,12 @@ pub struct GlesWorkbench {
     in_file_replace_input: Entity<InputState>,
     in_file_find_status: Option<String>,
 
-    terminal: Entity<TerminalView>,
+    shell_profiles: Vec<ShellProfile>,
+    terminal_groups: Vec<TerminalGroup>,
+    active_terminal_group: usize,
+    active_terminal_pane: usize,
+    next_terminal_id: usize,
+    shell_menu_open: bool,
 
     overlay_mode: Option<PaletteOverlayMode>,
     overlay_input: Entity<InputState>,
@@ -227,14 +284,29 @@ impl GlesWorkbench {
         })
         .detach();
 
+        let new_branch_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入新分支名，例如 feat/ui"));
+
+        cx.subscribe_in(&new_branch_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.run_git_create_branch(window, cx);
+            }
+        })
+        .detach();
+
+        let shell_profiles = available_shells();
+        let default_profile = shell_profiles[0].clone();
         let initial_cwd = args
             .folder
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from(r"C:\"));
-        let terminal = cx.new(|cx| {
+        let first_term_title = default_profile.label.clone();
+        let first_term = cx.new(|cx| {
             TerminalView::new(
-                settings.terminal_shell.clone(),
+                1,
+                first_term_title,
+                default_profile,
                 initial_cwd,
                 palette.clone(),
                 settings.editor_font_family.clone(),
@@ -242,6 +314,11 @@ impl GlesWorkbench {
                 cx,
             )
         });
+        let terminal_groups = vec![TerminalGroup {
+            id: 1,
+            panes: vec![first_term],
+            ratios: vec![1.0],
+        }];
 
         let installed_exts = ext_manager.list_installed();
         let mut wb = Self {
@@ -259,6 +336,8 @@ impl GlesWorkbench {
             active_sidebar: SidebarTab::Explorer,
             sidebar_visible: true,
             panel_visible: false,
+            panel_maximized: false,
+            drag_state: None,
             expanded_dirs: BTreeSet::new(),
             tree_rows: Vec::new(),
             new_item_creating: None,
@@ -271,6 +350,14 @@ impl GlesWorkbench {
             git_status: RepoStatus::default(),
             commit_input,
             show_commit_history: true,
+            scm_staged_expanded: true,
+            scm_changes_expanded: true,
+            scm_stashes_expanded: false,
+            commit_menu_open: false,
+            branch_picker_open: false,
+            new_branch_input,
+            expanded_commit_hash: None,
+            expanded_commit_files: Vec::new(),
             ext_search_input,
             installed_exts,
             registry_exts: Vec::new(),
@@ -283,7 +370,12 @@ impl GlesWorkbench {
             in_file_find_input,
             in_file_replace_input,
             in_file_find_status: None,
-            terminal,
+            shell_profiles,
+            terminal_groups,
+            active_terminal_group: 0,
+            active_terminal_pane: 0,
+            next_terminal_id: 2,
+            shell_menu_open: false,
             overlay_mode: None,
             overlay_input,
             overlay_files: Vec::new(),
@@ -307,7 +399,11 @@ impl GlesWorkbench {
     fn apply_theme(&mut self, palette: GlesPalette, cx: &mut Context<Self>) {
         self.palette = palette.clone();
         apply_palette_to_component_theme(&palette, cx);
-        self.terminal.update(cx, |t, _| t.set_palette(palette.clone()));
+        for grp in &self.terminal_groups {
+            for pane in &grp.panes {
+                pane.update(cx, |t, _| t.set_palette(palette.clone()));
+            }
+        }
         if let Some(fp) = &self.folder_picker {
             fp.update(cx, |f, _| f.set_palette(palette));
         }
@@ -349,7 +445,11 @@ impl GlesWorkbench {
 
         self.rebuild_file_tree();
         self.refresh_git_status();
-        self.terminal.update(cx, |t, _| t.restart(&folder));
+        if let Some(grp) = self.terminal_groups.get(self.active_terminal_group)
+            && let Some(pane) = grp.panes.get(self.active_terminal_pane)
+        {
+            pane.update(cx, |t, _| t.restart(&folder));
+        }
         self.status_toast = Some(format!(
             "已打开项目：{}",
             gles_core::normalize_display_path(&folder)
@@ -398,12 +498,137 @@ impl GlesWorkbench {
         }
     }
 
-    fn refresh_git_status(&mut self) {
+    pub(crate) fn refresh_git_status(&mut self) {
         self.git_status = self
             .workspace_root
             .as_deref()
             .map(gles_git::read_status)
             .unwrap_or_default();
+        if let Some(hash) = self.expanded_commit_hash.clone()
+            && let Some(root) = &self.git_status.repo_root
+        {
+            self.expanded_commit_files = gles_git::commit_files(root, &hash).unwrap_or_default();
+        }
+    }
+
+    fn current_terminal_cwd(&self) -> PathBuf {
+        self.workspace_root
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from(r"C:\"))
+    }
+
+    fn active_terminal_entity(&self) -> Option<Entity<TerminalView>> {
+        self.terminal_groups
+            .get(self.active_terminal_group)
+            .and_then(|g| g.panes.get(self.active_terminal_pane))
+            .cloned()
+    }
+
+    fn create_terminal_group(
+        &mut self,
+        profile: Option<ShellProfile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prof = profile.unwrap_or_else(|| self.shell_profiles[0].clone());
+        let id = self.next_terminal_id;
+        self.next_terminal_id += 1;
+        let title = prof.label.clone();
+        let cwd = self.current_terminal_cwd();
+        let palette = self.palette.clone();
+        let font_family = self.settings.editor_font_family.clone();
+        let font_size = self.settings.terminal_font_size;
+        let entity = cx.new(|cx| {
+            TerminalView::new(id, title, prof, cwd, palette, font_family, font_size, cx)
+        });
+        let fh = entity.read(cx).focus_handle(cx);
+        self.terminal_groups.push(TerminalGroup {
+            id,
+            panes: vec![entity],
+            ratios: vec![1.0],
+        });
+        self.active_terminal_group = self.terminal_groups.len() - 1;
+        self.active_terminal_pane = 0;
+        self.panel_visible = true;
+        self.shell_menu_open = false;
+        fh.focus(window, cx);
+        cx.notify();
+    }
+
+    fn split_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_groups.is_empty() {
+            self.create_terminal_group(None, window, cx);
+            return;
+        }
+        let g_idx = self.active_terminal_group.min(self.terminal_groups.len() - 1);
+        let prof = self.shell_profiles[0].clone();
+        let id = self.next_terminal_id;
+        self.next_terminal_id += 1;
+        let title = prof.label.clone();
+        let cwd = self.current_terminal_cwd();
+        let palette = self.palette.clone();
+        let font_family = self.settings.editor_font_family.clone();
+        let font_size = self.settings.terminal_font_size;
+        let entity = cx.new(|cx| {
+            TerminalView::new(id, title, prof, cwd, palette, font_family, font_size, cx)
+        });
+        let fh = entity.read(cx).focus_handle(cx);
+        let grp = &mut self.terminal_groups[g_idx];
+        grp.panes.push(entity);
+        let count = grp.panes.len() as f32;
+        grp.ratios = vec![1.0 / count; grp.panes.len()];
+        self.active_terminal_pane = grp.panes.len() - 1;
+        self.panel_visible = true;
+        fh.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_terminal_group(&mut self, group_idx: usize, cx: &mut Context<Self>) {
+        if group_idx >= self.terminal_groups.len() {
+            return;
+        }
+        let removed = self.terminal_groups.remove(group_idx);
+        for pane in removed.panes {
+            pane.update(cx, |t, _| t.kill());
+        }
+        if self.terminal_groups.is_empty() {
+            self.active_terminal_group = 0;
+            self.active_terminal_pane = 0;
+            self.panel_visible = false;
+        } else {
+            if self.active_terminal_group >= self.terminal_groups.len() {
+                self.active_terminal_group = self.terminal_groups.len() - 1;
+            }
+            self.active_terminal_pane = 0;
+        }
+        cx.notify();
+    }
+
+    fn close_terminal_pane(
+        &mut self,
+        group_idx: usize,
+        pane_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(grp) = self.terminal_groups.get_mut(group_idx) else {
+            return;
+        };
+        if grp.panes.len() <= 1 {
+            self.close_terminal_group(group_idx, cx);
+            return;
+        }
+        if pane_idx >= grp.panes.len() {
+            return;
+        }
+        let pane = grp.panes.remove(pane_idx);
+        pane.update(cx, |t, _| t.kill());
+        let count = grp.panes.len() as f32;
+        grp.ratios = vec![1.0 / count; grp.panes.len()];
+        if self.active_terminal_pane >= grp.panes.len() {
+            self.active_terminal_pane = grp.panes.len() - 1;
+        }
+        cx.notify();
     }
 
     fn create_code_editor_entity(
@@ -525,7 +750,7 @@ impl GlesWorkbench {
         }
     }
 
-    fn open_diff_tab(&mut self, rel_path: &str, staged: bool, cx: &mut Context<Self>) {
+    pub(crate) fn open_diff_tab(&mut self, rel_path: &str, staged: bool, cx: &mut Context<Self>) {
         let Some(root) = self.git_status.repo_root.clone() else {
             return;
         };
@@ -555,6 +780,43 @@ impl GlesWorkbench {
             }
             Err(err) => {
                 self.status_toast = Some(format!("生成 Diff 失败：{err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn open_commit_diff_tab(
+        &mut self,
+        hash: &str,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.git_status.repo_root.clone() else {
+            return;
+        };
+        match gles_git::commit_file_diff(&root, hash, rel_path) {
+            Ok(diff) => {
+                if let Some(existing) = self.tabs.iter().position(|t| {
+                    matches!(&t.kind, OpenTabKind::CommitDiff { hash: h, rel_path: r, .. } if h == hash && r == rel_path)
+                }) {
+                    self.active_tab = Some(existing);
+                } else {
+                    let id = self.next_tab_id;
+                    self.next_tab_id += 1;
+                    self.tabs.push(OpenTab {
+                        id,
+                        kind: OpenTabKind::CommitDiff {
+                            hash: hash.to_string(),
+                            rel_path: rel_path.to_string(),
+                            diff,
+                        },
+                    });
+                    self.active_tab = Some(self.tabs.len() - 1);
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("打开提交 Diff 失败：{err}"));
                 cx.notify();
             }
         }
@@ -642,7 +904,21 @@ impl GlesWorkbench {
         }
     }
 
-    fn run_git_stage_all(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn run_git_init(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        match gles_git::init_repo(&root) {
+            Ok(_) => {
+                self.refresh_git_status();
+                self.status_toast = Some("已初始化 Git 仓库".to_string());
+            }
+            Err(err) => self.status_toast = Some(format!("初始化仓库失败：{err}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_git_stage_all(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.git_status.repo_root.clone() else {
             return;
         };
@@ -656,7 +932,7 @@ impl GlesWorkbench {
         cx.notify();
     }
 
-    fn run_git_unstage_all(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn run_git_unstage_all(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.git_status.repo_root.clone() else {
             return;
         };
@@ -665,7 +941,44 @@ impl GlesWorkbench {
         cx.notify();
     }
 
-    fn run_git_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_git_discard_all(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_status.repo_root.clone() else {
+            return;
+        };
+        match gles_git::discard_all(&root) {
+            Ok(()) => {
+                self.refresh_git_status();
+                self.status_toast = Some("已放弃所有工作区更改".to_string());
+            }
+            Err(err) => self.status_toast = Some(format!("放弃更改失败：{err}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_git_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_git_commit_inner(false, false, false, window, cx);
+    }
+
+    pub(crate) fn run_git_commit_and_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_git_commit_inner(false, true, false, window, cx);
+    }
+
+    pub(crate) fn run_git_commit_and_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_git_commit_inner(false, false, true, window, cx);
+    }
+
+    pub(crate) fn run_git_commit_amend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_git_commit_inner(true, false, false, window, cx);
+    }
+
+    fn run_git_commit_inner(
+        &mut self,
+        amend: bool,
+        push_after: bool,
+        sync_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(root) = self.git_status.repo_root.clone() else {
             self.status_toast = Some("当前目录不是 Git 仓库".to_string());
             cx.notify();
@@ -675,15 +988,193 @@ impl GlesWorkbench {
         if self.git_status.staged.is_empty() && !self.git_status.unstaged.is_empty() {
             let _ = gles_git::stage_all(&root);
         }
-        match gles_git::commit(&root, &msg) {
+        match gles_git::commit_with_options(&root, &msg, amend) {
             Ok(_) => {
-                self.commit_input.update(cx, |st, cx| st.set_value("", window, cx));
+                self.commit_input
+                    .update(cx, |st, cx| st.set_value("", window, cx));
                 self.refresh_git_status();
-                self.status_toast = Some("Git 提交成功".to_string());
+                if sync_after {
+                    self.run_git_sync(cx);
+                } else if push_after {
+                    self.run_git_push(cx);
+                } else {
+                    self.status_toast = Some(if amend {
+                        "追加提交 (Amend) 成功".to_string()
+                    } else {
+                        "Git 提交成功".to_string()
+                    });
+                }
             }
             Err(err) => {
                 self.status_toast = Some(format!("Git 提交失败：{err}"));
             }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_git_pull(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_status.repo_root.clone() else {
+            return;
+        };
+        self.status_toast = Some("正在拉取远程更改...".to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { gles_git::pull(&root) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_git_status();
+                this.status_toast = Some(match res {
+                    Ok(_) => "拉取成功".to_string(),
+                    Err(err) => format!("拉取失败：{err}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_git_push(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_status.repo_root.clone() else {
+            return;
+        };
+        self.status_toast = Some("正在推送到远程仓库...".to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { gles_git::push(&root) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_git_status();
+                this.status_toast = Some(match res {
+                    Ok(_) => "推送成功".to_string(),
+                    Err(err) => format!("推送失败：{err}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_git_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_status.repo_root.clone() else {
+            return;
+        };
+        self.status_toast = Some("正在同步远程更改...".to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { gles_git::sync(&root) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_git_status();
+                this.status_toast = Some(match res {
+                    Ok(_) => "同步成功".to_string(),
+                    Err(err) => format!("同步失败：{err}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_git_create_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.git_status.repo_root.clone() else {
+            return;
+        };
+        let name = self.new_branch_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match gles_git::create_branch(&root, &name) {
+            Ok(()) => {
+                self.new_branch_input
+                    .update(cx, |st, cx| st.set_value("", window, cx));
+                self.branch_picker_open = false;
+                self.refresh_git_status();
+                self.status_toast = Some(format!("已创建并切换到分支：{name}"));
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("创建分支失败：{err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_git_checkout_branch(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.git_status.repo_root.clone() else {
+            return;
+        };
+        match gles_git::checkout_branch(&root, name) {
+            Ok(()) => {
+                self.refresh_git_status();
+                self.status_toast = Some(format!("已切换到分支：{name}"));
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("切换分支失败：{err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_git_stash_save(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_status.repo_root.clone() else {
+            return;
+        };
+        match gles_git::stash_save(&root, "") {
+            Ok(()) => {
+                self.scm_stashes_expanded = true;
+                self.refresh_git_status();
+                self.status_toast = Some("已储藏当前更改".to_string());
+            }
+            Err(err) => self.status_toast = Some(format!("储藏失败：{err}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_git_stash_pop(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(root) = self.git_status.repo_root.clone() else {
+            return;
+        };
+        match gles_git::stash_pop(&root, index) {
+            Ok(()) => {
+                self.refresh_git_status();
+                self.status_toast = Some("已弹出储藏更改".to_string());
+            }
+            Err(err) => self.status_toast = Some(format!("弹出储藏失败：{err}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_git_stash_drop(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(root) = self.git_status.repo_root.clone() else {
+            return;
+        };
+        match gles_git::stash_drop(&root, index) {
+            Ok(()) => {
+                self.refresh_git_status();
+                self.status_toast = Some("已删除储藏".to_string());
+            }
+            Err(err) => self.status_toast = Some(format!("删除储藏失败：{err}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_commit_expand(&mut self, hash: &str, cx: &mut Context<Self>) {
+        if self.expanded_commit_hash.as_deref() == Some(hash) {
+            self.expanded_commit_hash = None;
+            self.expanded_commit_files.clear();
+        } else {
+            self.expanded_commit_hash = Some(hash.to_string());
+            self.expanded_commit_files = self
+                .git_status
+                .repo_root
+                .as_deref()
+                .and_then(|r| gles_git::commit_files(r, hash).ok())
+                .unwrap_or_default();
         }
         cx.notify();
     }
@@ -983,24 +1474,43 @@ impl GlesWorkbench {
                 cx.notify();
             }
             CommandId::TogglePanel | CommandId::ToggleTerminal => {
-                self.panel_visible = !self.panel_visible;
-                if self.panel_visible {
-                    let fh = self.terminal.read(cx).focus_handle(cx);
-                    fh.focus(window, cx);
+                if !self.panel_visible && self.terminal_groups.is_empty() {
+                    self.create_terminal_group(None, window, cx);
+                } else {
+                    self.panel_visible = !self.panel_visible;
+                    if self.panel_visible
+                        && let Some(term) = self.active_terminal_entity()
+                    {
+                        let fh = term.read(cx).focus_handle(cx);
+                        fh.focus(window, cx);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
+            }
+            CommandId::NewTerminal => self.create_terminal_group(None, window, cx),
+            CommandId::SplitTerminal => self.split_active_terminal(window, cx),
+            CommandId::KillTerminal => {
+                let g = self.active_terminal_group;
+                let p = self.active_terminal_pane;
+                self.close_terminal_pane(g, p, cx);
             }
             CommandId::ToggleTheme => self.toggle_theme(cx),
             CommandId::OpenSettings | CommandId::ManageWorkspaceTrust => {
                 self.open_settings_tab(cx);
             }
+            CommandId::GitInit => self.run_git_init(cx),
             CommandId::GitStageAll => self.run_git_stage_all(cx),
             CommandId::GitUnstageAll => self.run_git_unstage_all(cx),
+            CommandId::GitDiscardAll => self.run_git_discard_all(cx),
             CommandId::GitCommit => self.run_git_commit(window, cx),
             CommandId::GitRefresh => {
                 self.refresh_git_status();
                 cx.notify();
             }
+            CommandId::GitPull => self.run_git_pull(cx),
+            CommandId::GitPush => self.run_git_push(cx),
+            CommandId::GitSync => self.run_git_sync(cx),
+            CommandId::GitStash => self.run_git_stash_save(cx),
             CommandId::ToggleDiffMode => {
                 self.settings.diff_side_by_side = !self.settings.diff_side_by_side;
                 self.save_settings();
@@ -1040,6 +1550,7 @@ impl GlesWorkbench {
                 "g" => self.execute_command(CommandId::ShowScm, window, cx),
                 "x" => self.execute_command(CommandId::ShowExtensions, window, cx),
                 "s" => self.execute_command(CommandId::SaveAll, window, cx),
+                "`" => self.execute_command(CommandId::NewTerminal, window, cx),
                 _ => {}
             }
         } else if mods.control && !mods.alt {
@@ -1083,6 +1594,58 @@ impl GlesWorkbench {
         }
         map
     }
+
+    fn on_drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag_state else {
+            return;
+        };
+        let x = f32::from(ev.position.x);
+        let y = f32::from(ev.position.y);
+        let dx = x - drag.start_x;
+        let dy = y - drag.start_y;
+        match drag.kind {
+            DragKind::SidebarWidth => {
+                self.settings.sidebar_width = (drag.initial_value + dx).clamp(180.0, 560.0);
+            }
+            DragKind::PanelHeight => {
+                let max_h = (f32::from(window.viewport_size().height) - 180.0).max(200.0);
+                self.settings.panel_height = (drag.initial_value - dy).clamp(120.0, max_h);
+                self.panel_maximized = false;
+            }
+            DragKind::TerminalListWidth => {
+                self.settings.terminal_list_width = (drag.initial_value - dx).clamp(120.0, 320.0);
+            }
+            DragKind::TerminalSplit { group_idx, left_idx } => {
+                if let Some(grp) = self.terminal_groups.get_mut(group_idx)
+                    && left_idx + 1 < grp.ratios.len()
+                {
+                    let total_w = (f32::from(window.viewport_size().width)
+                        - if self.sidebar_visible {
+                            self.settings.sidebar_width
+                        } else {
+                            0.0
+                        }
+                        - 48.0
+                        - self.settings.terminal_list_width)
+                        .max(300.0);
+                    let delta_ratio = dx / total_w;
+                    let pair_sum = grp.ratios[left_idx] + grp.ratios[left_idx + 1];
+                    let new_left = (drag.initial_value + delta_ratio)
+                        .clamp(0.15, (pair_sum - 0.15).max(0.15));
+                    grp.ratios[left_idx] = new_left;
+                    grp.ratios[left_idx + 1] = pair_sum - new_left;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_drag_end(&mut self, _ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_state.take().is_some() {
+            self.save_settings();
+            cx.notify();
+        }
+    }
 }
 
 impl Focusable for GlesWorkbench {
@@ -1112,6 +1675,9 @@ impl Render for GlesWorkbench {
             .id("gles-workbench-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_global_key_down))
+            .on_mouse_move(cx.listener(Self::on_drag_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_drag_end))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_drag_end))
             .size_full()
             .bg(bg)
             .text_color(text)
@@ -1140,7 +1706,7 @@ impl Render for GlesWorkbench {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().text_color(accent).child("🛡"))
+                                .child(div().text_color(accent).child(gles_icon(GlesIcon::ShieldAlert, 14.0)))
                                 .child(i18n::RESTRICTED_BANNER),
                         )
                         .child(
@@ -1182,12 +1748,12 @@ impl Render for GlesWorkbench {
                                             this.restricted_banner_dismissed = true;
                                             cx.notify();
                                         }))
-                                        .child("✕"),
+                                        .child(gles_icon(GlesIcon::Close, 13.0)),
                                 ),
                         ),
                 )
             })
-            // 3. 主体区域（左侧 4 图标活动栏 + 可折叠侧栏 + 中央编辑/Diff + 底部终端面板）
+            // 3. 主体区域（左侧 4 图标活动栏 + 可拖动改宽侧栏 + 中央编辑/Diff + 可拖动改高底部终端面板）
             .child(
                 div()
                     .flex_1()
@@ -1195,7 +1761,49 @@ impl Render for GlesWorkbench {
                     .flex()
                     .flex_row()
                     .child(self.render_activity_bar(cx))
-                    .when(self.sidebar_visible, |d| d.child(self.render_sidebar(cx)))
+                    .when(self.sidebar_visible, |d| {
+                        let start_w = self.settings.sidebar_width;
+                        let is_dragging = matches!(
+                            self.drag_state,
+                            Some(ActiveDrag {
+                                kind: DragKind::SidebarWidth,
+                                ..
+                            })
+                        );
+                        d.child(self.render_sidebar(cx)).child(
+                            div()
+                                .id("resize-sidebar-handle")
+                                .w(px(5.0))
+                                .ml(px(-2.0))
+                                .mr(px(-2.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                        this.drag_state = Some(ActiveDrag {
+                                            kind: DragKind::SidebarWidth,
+                                            start_x: f32::from(ev.position.x),
+                                            start_y: f32::from(ev.position.y),
+                                            initial_value: start_w,
+                                        });
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
+                                .hover(|s| s.bg(to_hsla_alpha(p.accent, 0.35)))
+                                .child(
+                                    div()
+                                        .w(px(if is_dragging { 2.0 } else { 1.0 }))
+                                        .h_full()
+                                        .bg(if is_dragging { accent } else { border }),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -1204,7 +1812,50 @@ impl Render for GlesWorkbench {
                             .flex()
                             .flex_col()
                             .child(div().flex_1().min_h(px(0.0)).child(self.render_editor_area(cx)))
-                            .when(self.panel_visible, |d| d.child(self.render_bottom_panel(cx))),
+                            .when(self.panel_visible, |d| {
+                                let start_h = self.settings.panel_height;
+                                let is_dragging = matches!(
+                                    self.drag_state,
+                                    Some(ActiveDrag {
+                                        kind: DragKind::PanelHeight,
+                                        ..
+                                    })
+                                );
+                                d.child(
+                                    div()
+                                        .id("resize-panel-handle")
+                                        .w_full()
+                                        .h(px(5.0))
+                                        .mt(px(-2.0))
+                                        .mb(px(-2.0))
+                                        .flex_shrink_0()
+                                        .cursor(CursorStyle::ResizeUpDown)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                                this.drag_state = Some(ActiveDrag {
+                                                    kind: DragKind::PanelHeight,
+                                                    start_x: f32::from(ev.position.x),
+                                                    start_y: f32::from(ev.position.y),
+                                                    initial_value: start_h,
+                                                });
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .hover(|s| s.bg(to_hsla_alpha(p.accent, 0.35)))
+                                        .child(
+                                            div()
+                                                .h(px(if is_dragging { 2.0 } else { 1.0 }))
+                                                .w_full()
+                                                .bg(if is_dragging { accent } else { border }),
+                                        ),
+                                )
+                                .child(self.render_bottom_panel(window, cx))
+                            }),
                     ),
             )
             // 4. 底部 24px 状态栏
@@ -1356,7 +2007,7 @@ impl Render for GlesWorkbench {
                                     this.status_toast = None;
                                     cx.notify();
                                 }))
-                                .child("✕"),
+                                .child(gles_icon(GlesIcon::Close, 12.0)),
                         ),
                 )
             })
@@ -1380,47 +2031,52 @@ impl GlesWorkbench {
             .as_deref()
             .and_then(|r| r.file_name())
             .and_then(|s| s.to_str())
-            .map(|name| format!("🔍  {name}  (Ctrl+P 转到文件)"))
-            .unwrap_or_else(|| "🔍  GlesCode  (Ctrl+Shift+P 命令面板)".to_string());
+            .map(|name| format!("{name}  (Ctrl+P 转到文件)"))
+            .unwrap_or_else(|| "GlesCode  (Ctrl+Shift+P 命令面板)".to_string());
 
-        let tool_btn = |id: &'static str, label: &'static str, cmd: CommandId, cx: &mut Context<Self>| {
+        let tool_btn = |id: &'static str, icon: GlesIcon, cmd: CommandId, cx: &mut Context<Self>| {
             div()
                 .id(id)
-                .px_2()
+                .w(px(28.0))
                 .h(px(26.0))
                 .rounded(px(5.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_xs()
                 .text_color(text)
                 .cursor_pointer()
                 .hover(|s| s.bg(hover_bg))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.execute_command(cmd, window, cx);
                 }))
-                .child(label)
+                .child(gles_icon(icon, 14.5))
         };
 
-        let is_max = window.is_maximized();
+        let is_max = is_window_maximized(window);
 
         div()
+            .id("gles-titlebar")
             .w_full()
-            .h(px(35.0))
+            .h(px(36.0))
             .bg(rail)
             .border_b_1()
             .border_color(border)
-            .px_3()
+            .pl_3()
+            .pr_1()
             .flex()
             .items_center()
-            .justify_between()
-            .gap_3()
-            // 左侧品牌标记
+            .gap_2()
+            // 左侧品牌标记（可拖动窗口 / 双击最大化还原）
             .child(
                 div()
+                    .id("tb-brand-drag")
+                    .h_full()
+                    .pr_2()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_double_click(|_, window, _| toggle_window_maximize(window))
                     .child(
                         div()
                             .w(px(18.0))
@@ -1442,7 +2098,17 @@ impl GlesWorkbench {
                             .child("GlesCode"),
                     ),
             )
-            // 居中命令中心条
+            // 左侧弹性拖动热区（支持最大化时拖动取消最大化 Aero Snap）
+            .child(
+                div()
+                    .id("tb-drag-left")
+                    .flex_1()
+                    .h_full()
+                    .min_w(px(16.0))
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_double_click(|_, window, _| toggle_window_maximize(window)),
+            )
+            // 居中命令中心条（可点击，不被拖动拦截）
             .child(
                 div()
                     .id("gles-command-center")
@@ -1456,6 +2122,7 @@ impl GlesWorkbench {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .gap_1p5()
                     .text_xs()
                     .text_color(muted)
                     .cursor_pointer()
@@ -1468,70 +2135,92 @@ impl GlesWorkbench {
                         };
                         this.open_overlay(mode, window, cx);
                     }))
+                    .child(gles_icon(GlesIcon::Search, 13.0))
                     .child(center_label),
             )
-            // 右侧 6 快捷工具 + 原生窗口按钮
+            // 右侧弹性拖动热区
             .child(
                 div()
+                    .id("tb-drag-right")
+                    .flex_1()
+                    .h_full()
+                    .min_w(px(16.0))
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_double_click(|_, window, _| toggle_window_maximize(window)),
+            )
+            // 右侧快捷工具 + 原生风格窗口控制按钮
+            .child(
+                div()
+                    .h_full()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .child(tool_btn("tb-open-folder", "📁", CommandId::OpenFolder, cx))
-                    .child(tool_btn("tb-sidebar", "◧", CommandId::ToggleSidebar, cx))
-                    .child(tool_btn("tb-panel", "◫", CommandId::TogglePanel, cx))
-                    .child(tool_btn("tb-term", ">_", CommandId::ToggleTerminal, cx))
+                    .gap_0p5()
+                    .child(tool_btn("tb-open-folder", GlesIcon::FolderOpen, CommandId::OpenFolder, cx))
+                    .child(tool_btn("tb-sidebar", GlesIcon::PanelLeft, CommandId::ToggleSidebar, cx))
+                    .child(tool_btn("tb-panel", GlesIcon::PanelBottom, CommandId::TogglePanel, cx))
+                    .child(tool_btn("tb-term", GlesIcon::Terminal, CommandId::ToggleTerminal, cx))
                     .child(tool_btn(
                         "tb-theme",
-                        if p.is_dark { "☀" } else { "☾" },
+                        if p.is_dark { GlesIcon::Sun } else { GlesIcon::Moon },
                         CommandId::ToggleTheme,
                         cx,
                     ))
-                    .child(tool_btn("tb-cmd", "⌘", CommandId::ShowCommandPalette, cx))
-                    .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(border))
+                    .child(tool_btn("tb-cmd", GlesIcon::Command, CommandId::ShowCommandPalette, cx))
+                    .child(div().w(px(1.0)).h(px(16.0)).mx_1p5().bg(border))
                     .child(
                         div()
                             .id("win-min")
-                            .w(px(32.0))
-                            .h(px(26.0))
+                            .w(px(36.0))
+                            .h(px(28.0))
                             .rounded(px(4.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
+                            .text_color(text)
                             .cursor_pointer()
                             .hover(|s| s.bg(hover_bg))
                             .on_click(|_, window, _| window.minimize_window())
-                            .child("─"),
+                            .child(gles_icon(GlesIcon::Minus, 13.5)),
                     )
                     .child(
                         div()
                             .id("win-max")
-                            .w(px(32.0))
-                            .h(px(26.0))
+                            .w(px(36.0))
+                            .h(px(28.0))
                             .rounded(px(4.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
+                            .text_color(text)
                             .cursor_pointer()
                             .hover(|s| s.bg(hover_bg))
-                            .on_click(|_, window, _| window.zoom_window())
-                            .child(if is_max { "❐" } else { "☐" }),
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                toggle_window_maximize(window);
+                                cx.notify();
+                            }))
+                            .child(gles_icon(
+                                if is_max {
+                                    GlesIcon::Restore
+                                } else {
+                                    GlesIcon::Maximize
+                                },
+                                12.5,
+                            )),
                     )
                     .child(
                         div()
                             .id("win-close")
-                            .w(px(32.0))
-                            .h(px(26.0))
+                            .w(px(36.0))
+                            .h(px(28.0))
                             .rounded(px(4.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
+                            .text_color(text)
                             .cursor_pointer()
                             .hover(|s| s.bg(danger).text_color(gpui::white()))
                             .on_click(|_, window, _| window.remove_window())
-                            .child("✕"),
+                            .child(gles_icon(GlesIcon::Close, 13.5)),
                     ),
             )
     }
@@ -1545,18 +2234,21 @@ impl GlesWorkbench {
         let sel_bg = to_hsla(p.selected);
         let hover_bg = to_hsla(p.surface_hover);
 
-        let git_count = self.git_status.staged.len() + self.git_status.unstaged.len();
+        let git_count = self.git_status.staged.len()
+            + self.git_status.unstaged.len()
+            + self.git_status.conflicted.len();
 
         let items = [
-            (SidebarTab::Explorer, "ab-explorer", "📁", "资源管理器 (Ctrl+Shift+E)"),
-            (SidebarTab::Search, "ab-search", "🔍", "全局搜索 (Ctrl+Shift+F)"),
-            (SidebarTab::Scm, "ab-scm", "⎇", "源代码管理 (Ctrl+Shift+G)"),
-            (SidebarTab::Extensions, "ab-ext", "❖", "扩展 (Ctrl+Shift+X)"),
+            (SidebarTab::Explorer, "ab-explorer", GlesIcon::Files, "资源管理器 (Ctrl+Shift+E)"),
+            (SidebarTab::Search, "ab-search", GlesIcon::Search, "全局搜索 (Ctrl+Shift+F)"),
+            (SidebarTab::Scm, "ab-scm", GlesIcon::GitBranch, "源代码管理 (Ctrl+Shift+G)"),
+            (SidebarTab::Extensions, "ab-ext", GlesIcon::Blocks, "扩展 (Ctrl+Shift+X)"),
         ];
 
         div()
             .w(px(48.0))
             .h_full()
+            .flex_shrink_0()
             .bg(rail)
             .border_r_1()
             .border_color(border)
@@ -1594,7 +2286,7 @@ impl GlesWorkbench {
                         }
                         cx.notify();
                     }))
-                    .child(div().text_base().child(icon))
+                    .child(gles_icon(icon, 19.0))
                     .when(tab == SidebarTab::Scm && git_count > 0, |d| {
                         d.child(
                             div()
@@ -1627,11 +2319,10 @@ impl GlesWorkbench {
         };
 
         div()
-            .w(px(self.settings.sidebar_width.clamp(200.0, 420.0)))
+            .w(px(self.settings.sidebar_width.clamp(180.0, 560.0)))
             .h_full()
+            .flex_shrink_0()
             .bg(rail)
-            .border_r_1()
-            .border_color(border)
             .flex()
             .flex_col()
             .child(
@@ -1736,50 +2427,59 @@ impl GlesWorkbench {
                             .child(
                                 div()
                                     .id("exp-new-file")
-                                    .px_1p5()
-                                    .py_0p5()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
                                     .rounded(px(4.0))
-                                    .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(muted)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(hover_bg))
+                                    .hover(|s| s.bg(hover_bg).text_color(text))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.new_item_creating = Some((root_for_file.clone(), false));
                                         this.new_item_input.update(cx, |st, cx| st.focus(window, cx));
                                         cx.notify();
                                     }))
-                                    .child("+文件"),
+                                    .child(gles_icon(GlesIcon::FilePlus, 13.5)),
                             )
                             .child(
                                 div()
                                     .id("exp-new-dir")
-                                    .px_1p5()
-                                    .py_0p5()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
                                     .rounded(px(4.0))
-                                    .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(muted)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(hover_bg))
+                                    .hover(|s| s.bg(hover_bg).text_color(text))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.new_item_creating = Some((root_for_dir.clone(), true));
                                         this.new_item_input.update(cx, |st, cx| st.focus(window, cx));
                                         cx.notify();
                                     }))
-                                    .child("+目录"),
+                                    .child(gles_icon(GlesIcon::FolderPlus, 13.5)),
                             )
                             .child(
                                 div()
                                     .id("exp-refresh")
-                                    .px_1p5()
-                                    .py_0p5()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
                                     .rounded(px(4.0))
-                                    .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(muted)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(hover_bg))
+                                    .hover(|s| s.bg(hover_bg).text_color(text))
                                     .on_click(cx.listener(|this, _, _w, cx| {
                                         this.rebuild_file_tree();
                                         this.refresh_git_status();
                                         cx.notify();
                                     }))
-                                    .child("↻"),
+                                    .child(gles_icon(GlesIcon::Refresh, 13.0)),
                             ),
                     ),
             )
@@ -1812,11 +2512,7 @@ impl GlesWorkbench {
                             .replace('/', "\\")
                             .to_ascii_lowercase();
                         let badge = badges.get(&rel_key).copied();
-                        let prefix = if is_dir {
-                            if row.expanded { "▾ 📁" } else { "▸ 📁" }
-                        } else {
-                            "   📄"
-                        };
+                        let expanded = row.expanded;
                         div()
                             .id(("tree-row", i))
                             .pl(px(8.0 + row.depth as f32 * 14.0))
@@ -1847,7 +2543,31 @@ impl GlesWorkbench {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(div().text_color(muted).child(prefix))
+                                    .when(is_dir, |d| {
+                                        d.child(div().text_color(muted).child(gles_icon(
+                                            if expanded {
+                                                GlesIcon::ChevronDown
+                                            } else {
+                                                GlesIcon::ChevronRight
+                                            },
+                                            12.0,
+                                        )))
+                                        .child(div().text_color(accent).child(gles_icon(
+                                            if expanded {
+                                                GlesIcon::FolderOpen
+                                            } else {
+                                                GlesIcon::Folder
+                                            },
+                                            13.5,
+                                        )))
+                                    })
+                                    .when(!is_dir, |d| {
+                                        d.child(div().w(px(12.0))).child(
+                                            div()
+                                                .text_color(muted)
+                                                .child(gles_icon(GlesIcon::File, 13.0)),
+                                        )
+                                    })
                                     .child(div().text_color(text).child(row.name.clone())),
                             )
                             .when_some(badge, |d, b| {
@@ -1988,281 +2708,6 @@ impl GlesWorkbench {
                                     .child(hit.line_text.trim().to_string()),
                             )
                     })),
-            )
-    }
-
-    fn render_scm_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = &self.palette;
-        let bg = to_hsla(p.paper);
-        let border = to_hsla(p.line);
-        let text = to_hsla(p.text);
-        let muted = to_hsla(p.text_muted);
-        let accent = to_hsla(p.accent);
-        let accent_text = to_hsla(p.accent_text);
-        let hover_bg = to_hsla(p.surface_hover);
-
-        let Some(repo_root) = self.git_status.repo_root.clone() else {
-            return div()
-                .p_4()
-                .text_xs()
-                .text_color(muted)
-                .child("当前打开的文件夹不是 Git 仓库。");
-        };
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .p_2p5()
-                    .border_b_1()
-                    .border_color(border)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(div().text_color(accent).child(format!("⎇ {}", self.git_status.branch)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .id("scm-stage-all")
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(4.0))
-                                            .border_1()
-                                            .border_color(border)
-                                            .bg(bg)
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(hover_bg))
-                                            .on_click(cx.listener(|this, _, _w, cx| {
-                                                this.run_git_stage_all(cx);
-                                            }))
-                                            .child("全部暂存"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("scm-refresh")
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(4.0))
-                                            .border_1()
-                                            .border_color(border)
-                                            .bg(bg)
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(hover_bg))
-                                            .on_click(cx.listener(|this, _, _w, cx| {
-                                                this.refresh_git_status();
-                                                cx.notify();
-                                            }))
-                                            .child("↻"),
-                                    ),
-                            ),
-                    )
-                    .child(Input::new(&self.commit_input))
-                    .child(
-                        div()
-                            .id("scm-commit-btn")
-                            .py_1p5()
-                            .rounded(px(6.0))
-                            .bg(accent)
-                            .text_color(accent_text)
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.run_git_commit(window, cx);
-                            }))
-                            .child("提交 (Ctrl+Enter)"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("scm-list-scroll")
-                    .flex_1()
-                    .p_2()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when(!self.git_status.staged.is_empty(), |d| {
-                        let root_unstage = repo_root.clone();
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(muted)
-                                        .child(format!("暂存的更改 ({})", self.git_status.staged.len())),
-                                )
-                                .children(self.git_status.staged.iter().enumerate().map(|(i, c)| {
-                                    let rel = c.rel_path.clone();
-                                    let rel_btn = rel.clone();
-                                    let r = root_unstage.clone();
-                                    div()
-                                        .id(("scm-staged", i))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(hover_bg))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_xs()
-                                        .on_click(cx.listener(move |this, _, _w, cx| {
-                                            this.open_diff_tab(&rel, true, cx);
-                                        }))
-                                        .child(div().text_color(text).child(c.rel_path.clone()))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .id(("scm-unstage-one", i))
-                                                        .px_1()
-                                                        .text_color(muted)
-                                                        .hover(|s| s.text_color(text))
-                                                        .on_click(cx.listener(move |this, _, _w, cx| {
-                                                            let _ = gles_git::unstage_file(&r, &rel_btn);
-                                                            this.refresh_git_status();
-                                                            cx.notify();
-                                                        }))
-                                                        .child("−"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .font_weight(gpui::FontWeight::BOLD)
-                                                        .text_color(to_hsla(p.added))
-                                                        .child(c.kind.badge()),
-                                                ),
-                                        )
-                                })),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child(format!("更改 ({})", self.git_status.unstaged.len())),
-                            )
-                            .when(self.git_status.unstaged.is_empty(), |d| {
-                                d.child(div().text_xs().text_color(muted).child("工作区干净"))
-                            })
-                            .children(self.git_status.unstaged.iter().enumerate().map(|(i, c)| {
-                                let rel = c.rel_path.clone();
-                                let rel_stage = rel.clone();
-                                let r = repo_root.clone();
-                                div()
-                                    .id(("scm-unstaged", i))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(hover_bg))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .on_click(cx.listener(move |this, _, _w, cx| {
-                                        this.open_diff_tab(&rel, false, cx);
-                                    }))
-                                    .child(div().text_color(text).child(c.rel_path.clone()))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .id(("scm-stage-one", i))
-                                                    .px_1()
-                                                    .text_color(muted)
-                                                    .hover(|s| s.text_color(text))
-                                                    .on_click(cx.listener(move |this, _, _w, cx| {
-                                                        let _ = gles_git::stage_file(&r, &rel_stage);
-                                                        this.refresh_git_status();
-                                                        cx.notify();
-                                                    }))
-                                                    .child("+"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(to_hsla(p.modified))
-                                                    .child(c.kind.badge()),
-                                            ),
-                                    )
-                            })),
-                    )
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id("scm-toggle-history")
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.show_commit_history = !this.show_commit_history;
-                                        cx.notify();
-                                    }))
-                                    .child(if self.show_commit_history {
-                                        "▾ 提交历史"
-                                    } else {
-                                        "▸ 提交历史"
-                                    }),
-                            )
-                            .when(self.show_commit_history, |d| {
-                                d.children(self.git_status.commits.iter().map(|c| {
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(4.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(div().text_xs().text_color(text).child(c.summary.clone()))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(muted)
-                                                .child(format!(
-                                                    "{} · {} · {}",
-                                                    c.short_hash, c.author, c.relative_date
-                                                )),
-                                        )
-                                }))
-                            }),
-                    ),
             )
     }
 
@@ -2492,7 +2937,10 @@ impl GlesWorkbench {
         }
 
         let active_idx = self.active_tab.unwrap_or(0).min(self.tabs.len() - 1);
-        let is_diff = matches!(self.tabs[active_idx].kind, OpenTabKind::Diff { .. });
+        let is_diff = matches!(
+            self.tabs[active_idx].kind,
+            OpenTabKind::Diff { .. } | OpenTabKind::CommitDiff { .. }
+        );
 
         div()
             .size_full()
@@ -2554,7 +3002,7 @@ impl GlesWorkbench {
                                                 this.close_tab(i, cx);
                                                 cx.stop_propagation();
                                             }))
-                                            .child("✕"),
+                                            .child(gles_icon(GlesIcon::Close, 11.5)),
                                     )
                             })),
                     )
@@ -2627,7 +3075,7 @@ impl GlesWorkbench {
                                         this.in_file_find_open = false;
                                         cx.notify();
                                     }))
-                                    .child("✕"),
+                                    .child(gles_icon(GlesIcon::Close, 12.0)),
                             ),
                     )
                 },
@@ -2640,13 +3088,15 @@ impl GlesWorkbench {
                     .text_size(px(self.settings.editor_font_size))
                     .child(Editor::new(editor).h(gpui::relative(1.0)).appearance(false).bordered(false))
                     .into_any_element(),
-                OpenTabKind::Diff { diff, .. } => render_diff_view(
-                    diff,
-                    self.settings.diff_side_by_side,
-                    &self.palette,
-                    &self.settings.editor_font_family,
-                    self.settings.editor_font_size,
-                ),
+                OpenTabKind::Diff { diff, .. } | OpenTabKind::CommitDiff { diff, .. } => {
+                    render_diff_view(
+                        diff,
+                        self.settings.diff_side_by_side,
+                        &self.palette,
+                        &self.settings.editor_font_family,
+                        self.settings.editor_font_size,
+                    )
+                }
                 OpenTabKind::Settings => self.render_settings_view(cx).into_any_element(),
             }))
             .into_any_element()
@@ -2663,19 +3113,19 @@ impl GlesWorkbench {
         let tint = to_hsla_alpha(p.accent, 0.12);
 
         let is_no_folder = self.workspace_root.is_none();
-        let actions: [(&'static str, &'static str, &'static str, CommandId); 4] = if is_no_folder {
+        let actions: [(GlesIcon, &'static str, &'static str, CommandId); 4] = if is_no_folder {
             [
-                ("📁", "打开文件夹", "Ctrl+K Ctrl+O", CommandId::OpenFolder),
-                ("📄", "新建文件", "Ctrl+N", CommandId::NewUntitledFile),
-                ("📂", "打开文件", "Ctrl+O", CommandId::OpenFile),
-                (">_", "切换终端", "Ctrl+`", CommandId::ToggleTerminal),
+                (GlesIcon::FolderOpen, "打开文件夹", "Ctrl+K Ctrl+O", CommandId::OpenFolder),
+                (GlesIcon::FilePlus, "新建文件", "Ctrl+N", CommandId::NewUntitledFile),
+                (GlesIcon::File, "打开文件", "Ctrl+O", CommandId::OpenFile),
+                (GlesIcon::Terminal, "切换终端", "Ctrl+`", CommandId::ToggleTerminal),
             ]
         } else {
             [
-                ("📄", "转到文件", "Ctrl+P", CommandId::QuickOpen),
-                ("🔍", "全局搜索", "Ctrl+Shift+F", CommandId::FindInFiles),
-                ("⎇", "查看更改", "Ctrl+Shift+G", CommandId::ShowScm),
-                (">_", "切换终端", "Ctrl+`", CommandId::ToggleTerminal),
+                (GlesIcon::File, "转到文件", "Ctrl+P", CommandId::QuickOpen),
+                (GlesIcon::Search, "全局搜索", "Ctrl+Shift+F", CommandId::FindInFiles),
+                (GlesIcon::GitBranch, "查看更改", "Ctrl+Shift+G", CommandId::ShowScm),
+                (GlesIcon::Terminal, "切换终端", "Ctrl+`", CommandId::ToggleTerminal),
             ]
         };
 
@@ -2749,7 +3199,7 @@ impl GlesWorkbench {
                                     .flex()
                                     .items_center()
                                     .gap_3()
-                                    .child(div().text_color(accent).child(ico))
+                                    .child(div().text_color(accent).child(gles_icon(ico, 17.0)))
                                     .child(div().text_sm().text_color(text).child(label)),
                             )
                             .child(
@@ -2956,33 +3406,79 @@ impl GlesWorkbench {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.execute_command(CommandId::ToggleDiffMode, window, cx);
                             }))
-                            .child(format!(
-                                "{}  默认使用并排 Diff 视图",
-                                if self.settings.diff_side_by_side { "☑" } else { "☐" }
-                            )),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_color(accent).child(gles_icon(
+                                if self.settings.diff_side_by_side {
+                                    GlesIcon::CheckSquare
+                                } else {
+                                    GlesIcon::SquareUnchecked
+                                },
+                                14.0,
+                            )))
+                            .child("默认使用并排 Diff 视图"),
                     ),
             )
     }
 
-    fn render_bottom_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_bottom_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
+        let bg = to_hsla(p.paper);
         let rail = to_hsla(p.rail);
         let border = to_hsla(p.line);
         let text = to_hsla(p.text);
         let muted = to_hsla(p.text_muted);
         let accent = to_hsla(p.accent);
         let hover_bg = to_hsla(p.surface_hover);
+        let sel_bg = to_hsla(p.selected);
+        let danger = to_hsla(p.danger);
+
+        let panel_h = if self.panel_maximized {
+            (f32::from(window.viewport_size().height) - 130.0).max(260.0)
+        } else {
+            self.settings.panel_height.clamp(120.0, 620.0)
+        };
+        let list_w = self.settings.terminal_list_width.clamp(120.0, 320.0);
+        let active_g = self
+            .active_terminal_group
+            .min(self.terminal_groups.len().saturating_sub(1));
+        let term_count = self.terminal_groups.len();
+        let is_list_dragging = matches!(
+            self.drag_state,
+            Some(ActiveDrag {
+                kind: DragKind::TerminalListWidth,
+                ..
+            })
+        );
+
+        let icon_btn = |id: &'static str, icon: GlesIcon| {
+            div()
+                .id(id)
+                .w(px(24.0))
+                .h(px(22.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(muted)
+                .hover(|s| s.bg(hover_bg).text_color(text))
+                .child(gles_icon(icon, 13.0))
+        };
 
         div()
             .w_full()
-            .h(px(self.settings.panel_height.clamp(160.0, 480.0)))
-            .border_t_1()
-            .border_color(border)
+            .h(px(panel_h))
+            .flex_shrink_0()
+            .bg(bg)
             .flex()
             .flex_col()
+            .relative()
+            // 面板标题栏（对齐 VS Code）
             .child(
                 div()
-                    .h(px(30.0))
+                    .h(px(32.0))
                     .px_3()
                     .bg(rail)
                     .border_b_1()
@@ -2995,7 +3491,7 @@ impl GlesWorkbench {
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
                             .child(
                                 div()
                                     .pb_0p5()
@@ -3003,52 +3499,359 @@ impl GlesWorkbench {
                                     .border_color(accent)
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(text)
-                                    .child(format!("终端 ({})", self.settings.terminal_shell)),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(gles_icon(GlesIcon::Terminal, 13.0))
+                                    .child(format!("终端 ({term_count})")),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_0p5()
                             .child(
-                                div()
-                                    .id("term-restart-btn")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .text_color(muted)
-                                    .hover(|s| s.bg(hover_bg).text_color(text))
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        let cwd = this
-                                            .workspace_root
-                                            .clone()
-                                            .or_else(|| std::env::current_dir().ok())
-                                            .unwrap_or_else(|| PathBuf::from(r"C:\"));
-                                        this.terminal.update(cx, |t, _| t.restart(&cwd));
+                                icon_btn("term-new-btn", GlesIcon::Plus).on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.create_terminal_group(None, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                icon_btn("term-shell-menu-btn", GlesIcon::ChevronDown).on_click(
+                                    cx.listener(|this, _, _w, cx| {
+                                        this.shell_menu_open = !this.shell_menu_open;
                                         cx.notify();
-                                    }))
-                                    .child("重启终端"),
+                                    }),
+                                ),
+                            )
+                            .child(
+                                icon_btn("term-split-btn", GlesIcon::SplitHorizontal).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.split_active_terminal(window, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                icon_btn("term-clear-btn", GlesIcon::Eraser).on_click(cx.listener(
+                                    |this, _, _w, cx| {
+                                        if let Some(term) = this.active_terminal_entity() {
+                                            term.read(cx).clear();
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                icon_btn("term-restart-btn", GlesIcon::Refresh).on_click(
+                                    cx.listener(|this, _, _w, cx| {
+                                        let cwd = this.current_terminal_cwd();
+                                        if let Some(term) = this.active_terminal_entity() {
+                                            term.update(cx, |t, _| t.restart(&cwd));
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
                             )
                             .child(
                                 div()
-                                    .id("term-close-btn")
-                                    .px_1p5()
-                                    .py_0p5()
+                                    .id("term-kill-active-btn")
+                                    .w(px(24.0))
+                                    .h(px(22.0))
                                     .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .text_color(muted)
-                                    .hover(|s| s.bg(hover_bg).text_color(text))
+                                    .hover(|s| s.bg(hover_bg).text_color(danger))
                                     .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.panel_visible = false;
-                                        cx.notify();
+                                        let g = this.active_terminal_group;
+                                        let p = this.active_terminal_pane;
+                                        this.close_terminal_pane(g, p, cx);
                                     }))
-                                    .child("✕"),
+                                    .child(gles_icon(GlesIcon::Trash, 13.0)),
+                            )
+                            .child(div().w(px(1.0)).h(px(14.0)).mx_1().bg(border))
+                            .child(
+                                icon_btn(
+                                    "term-max-btn",
+                                    if self.panel_maximized {
+                                        GlesIcon::MinimizePanel
+                                    } else {
+                                        GlesIcon::MaximizePanel
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, _w, cx| {
+                                    this.panel_maximized = !this.panel_maximized;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                icon_btn("term-close-btn", GlesIcon::Close).on_click(cx.listener(
+                                    |this, _, _w, cx| {
+                                        this.panel_visible = false;
+                                        this.shell_menu_open = false;
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     ),
             )
-            .child(div().flex_1().min_h(px(0.0)).child(self.terminal.clone()))
+            // Shell 选择下拉菜单
+            .when(self.shell_menu_open, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(34.0))
+                        .right(px(140.0))
+                        .w(px(190.0))
+                        .p_1()
+                        .rounded(px(6.0))
+                        .bg(rail)
+                        .border_1()
+                        .border_color(accent)
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .text_xs()
+                        .children(self.shell_profiles.iter().enumerate().map(|(i, prof)| {
+                            let prof_clone = prof.clone();
+                            div()
+                                .id(("shell-opt", i))
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .text_color(text)
+                                .hover(|s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.create_terminal_group(
+                                        Some(prof_clone.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(div().text_color(accent).child(gles_icon(GlesIcon::Terminal, 12.5)))
+                                .child(prof.label.clone())
+                        })),
+                )
+            })
+            // 终端内容区 + 右侧可拖动改宽的实例列表
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_row()
+                    // 左侧主终端拆分窗格组
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .when_some(self.terminal_groups.get(active_g), |container, grp| {
+                                let pane_count = grp.panes.len();
+                                let mut els: Vec<gpui::AnyElement> = Vec::new();
+                                for (pi, pane) in grp.panes.iter().enumerate() {
+                                    let ratio = grp.ratios.get(pi).copied().unwrap_or(1.0);
+                                    let is_active_pane = pi == self.active_terminal_pane;
+                                    els.push(
+                                        div()
+                                            .id(("term-pane-wrap", grp.id * 100 + pi))
+                                            .h_full()
+                                            .flex_grow(ratio)
+                                            .flex_shrink(1.0)
+                                            .flex_basis(px(0.0))
+                                            .min_w(px(80.0))
+                                            .border_t_1()
+                                            .border_color(if pane_count > 1 && is_active_pane {
+                                                accent
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.active_terminal_pane = pi;
+                                                cx.notify();
+                                            }))
+                                            .child(pane.clone())
+                                            .into_any_element(),
+                                    );
+                                    if pi + 1 < pane_count {
+                                        let init_ratio = grp.ratios.get(pi).copied().unwrap_or(0.5);
+                                        let is_split_drag = matches!(
+                                            self.drag_state,
+                                            Some(ActiveDrag {
+                                                kind: DragKind::TerminalSplit { group_idx, left_idx },
+                                                ..
+                                            }) if group_idx == active_g && left_idx == pi
+                                        );
+                                        els.push(
+                                            div()
+                                                .id(("term-split-handle", grp.id * 100 + pi))
+                                                .w(px(5.0))
+                                                .h_full()
+                                                .flex_shrink_0()
+                                                .cursor(CursorStyle::ResizeLeftRight)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                                        this.drag_state = Some(ActiveDrag {
+                                                            kind: DragKind::TerminalSplit {
+                                                                group_idx: active_g,
+                                                                left_idx: pi,
+                                                            },
+                                                            start_x: f32::from(ev.position.x),
+                                                            start_y: f32::from(ev.position.y),
+                                                            initial_value: init_ratio,
+                                                        });
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .hover(|s| s.bg(to_hsla_alpha(p.accent, 0.35)))
+                                                .child(
+                                                    div()
+                                                        .w(px(if is_split_drag { 2.0 } else { 1.0 }))
+                                                        .h_full()
+                                                        .bg(if is_split_drag { accent } else { border }),
+                                                )
+                                                .into_any_element(),
+                                        );
+                                    }
+                                }
+                                container.children(els)
+                            }),
+                    )
+                    // 终端列表拖拽分隔条
+                    .child(
+                        div()
+                            .id("resize-term-list-handle")
+                            .w(px(5.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    this.drag_state = Some(ActiveDrag {
+                                        kind: DragKind::TerminalListWidth,
+                                        start_x: f32::from(ev.position.x),
+                                        start_y: f32::from(ev.position.y),
+                                        initial_value: list_w,
+                                    });
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .hover(|s| s.bg(to_hsla_alpha(p.accent, 0.35)))
+                            .child(
+                                div()
+                                    .w(px(if is_list_dragging { 2.0 } else { 1.0 }))
+                                    .h_full()
+                                    .bg(if is_list_dragging { accent } else { border }),
+                            ),
+                    )
+                    // 右侧 VS Code 风格终端实例列表
+                    .child(
+                        div()
+                            .id("term-list-scroll")
+                            .w(px(list_w))
+                            .h_full()
+                            .flex_shrink_0()
+                            .bg(rail)
+                            .p_1()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(self.terminal_groups.iter().enumerate().map(|(gi, grp)| {
+                                let is_active = gi == active_g;
+                                let first_title = grp
+                                    .panes
+                                    .first()
+                                    .map(|e| e.read(cx).title.clone())
+                                    .unwrap_or_else(|| "Terminal".to_string());
+                                let exited = grp.panes.iter().all(|e| e.read(cx).is_exited());
+                                let label = if grp.panes.len() > 1 {
+                                    format!("{first_title} ({})", grp.panes.len())
+                                } else {
+                                    format!("{}. {first_title}", gi + 1)
+                                };
+                                div()
+                                    .id(("term-list-item", grp.id))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(if is_active { sel_bg } else { gpui::transparent_black() })
+                                    .hover(|s| s.bg(if is_active { sel_bg } else { hover_bg }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.active_terminal_group = gi;
+                                        this.active_terminal_pane = 0;
+                                        if let Some(term) = this.active_terminal_entity() {
+                                            let fh = term.read(cx).focus_handle(cx);
+                                            fh.focus(window, cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w(px(0.0))
+                                            .child(div().text_color(if exited {
+                                                muted
+                                            } else if is_active {
+                                                accent
+                                            } else {
+                                                text
+                                            }).child(gles_icon(GlesIcon::Terminal, 12.0)))
+                                            .child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .text_color(if is_active { text } else { muted })
+                                                    .child(label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("term-list-close", grp.id))
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .rounded(px(3.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(muted)
+                                            .hover(|s| s.bg(bg).text_color(danger))
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.close_terminal_group(gi, cx);
+                                                cx.stop_propagation();
+                                            }))
+                                            .child(gles_icon(GlesIcon::Trash, 11.0)),
+                                    )
+                            })),
+                    ),
+            )
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3065,10 +3868,13 @@ impl GlesWorkbench {
             .and_then(|i| self.tabs.get(i))
             .map(|t| match &t.kind {
                 OpenTabKind::Code { doc, .. } => (doc.language.display_name, doc.line_ending.label()),
-                OpenTabKind::Diff { .. } => ("Diff 对比", "UTF-8"),
+                OpenTabKind::Diff { .. } | OpenTabKind::CommitDiff { .. } => ("Diff 对比", "UTF-8"),
                 OpenTabKind::Settings => ("设置", ""),
             })
             .unwrap_or(("就绪", ""));
+
+        let ahead = self.git_status.ahead;
+        let behind = self.git_status.behind;
 
         div()
             .w_full()
@@ -3093,10 +3899,19 @@ impl GlesWorkbench {
                                 .id("sb-branch")
                                 .cursor_pointer()
                                 .text_color(accent)
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.execute_command(CommandId::ShowScm, window, cx);
+                                    this.branch_picker_open = true;
                                 }))
-                                .child(format!("⎇ {}", self.git_status.branch)),
+                                .child(gles_icon(GlesIcon::GitBranch, 12.0))
+                                .child(self.git_status.branch.clone())
+                                .when(ahead > 0 || behind > 0, |el| {
+                                    el.child(gles_icon(GlesIcon::Sync, 11.0))
+                                        .child(format!("{ahead}/{behind}"))
+                                }),
                         )
                     })
                     .when(self.workspace_root.is_some(), |d| {
@@ -3106,6 +3921,9 @@ impl GlesWorkbench {
                                 .px_1p5()
                                 .rounded(px(3.0))
                                 .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .bg(if self.workspace_trusted {
                                     gpui::transparent_black()
                                 } else {
@@ -3115,10 +3933,18 @@ impl GlesWorkbench {
                                 .on_click(cx.listener(|this, _, _w, cx| {
                                     this.open_settings_tab(cx);
                                 }))
+                                .child(gles_icon(
+                                    if self.workspace_trusted {
+                                        GlesIcon::ShieldCheck
+                                    } else {
+                                        GlesIcon::ShieldAlert
+                                    },
+                                    12.0,
+                                ))
                                 .child(if self.workspace_trusted {
-                                    "🛡 受信任"
+                                    "受信任"
                                 } else {
-                                    "🛡 受限模式"
+                                    "受限模式"
                                 }),
                         )
                     }),

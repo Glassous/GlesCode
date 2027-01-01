@@ -3,39 +3,50 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gles_core::theme::GlesPalette;
-use gles_terminal::{TerminalRgb, TerminalSession};
+use gles_terminal::{ShellProfile, TerminalRgb, TerminalSession};
 use gpui::prelude::*;
-use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, Window, div, px, rgb};
+use gpui::{
+    App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollDelta, ScrollEvent, Window,
+    canvas, div, px, rgb,
+};
 
+use crate::icons::{GlesIcon, gles_icon};
 use crate::theme::to_hsla;
 
 /// 纯 Rust GPU 渲染的集成终端视图（ConPTY + `alacritty_terminal`）。
 pub struct TerminalView {
+    pub id: usize,
+    pub title: String,
+    pub profile: ShellProfile,
     session: Option<Arc<TerminalSession>>,
     error: Option<String>,
-    shell: String,
     cwd: PathBuf,
     palette: GlesPalette,
     font_family: String,
     font_size: f32,
+    last_cols: u16,
+    last_rows: u16,
     focus_handle: FocusHandle,
 }
 
 impl TerminalView {
     pub fn new(
-        shell: String,
+        id: usize,
+        title: String,
+        profile: ShellProfile,
         cwd: PathBuf,
         palette: GlesPalette,
         font_family: String,
         font_size: f32,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (session, error) = match TerminalSession::spawn(&shell, &cwd, 120, 22) {
-            Ok(s) => (Some(Arc::new(s)), None),
-            Err(e) => (None, Some(e.to_string())),
-        };
+        let arg_refs: Vec<&str> = profile.args.iter().map(|s| s.as_str()).collect();
+        let (session, error) =
+            match TerminalSession::spawn_with_args(&profile.executable, &arg_refs, &cwd, 100, 20) {
+                Ok(s) => (Some(Arc::new(s)), None),
+                Err(e) => (None, Some(e.to_string())),
+            };
 
-        // 轻量后台定时刷新终端网格快照，保持流畅输出。
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -50,13 +61,17 @@ impl TerminalView {
         .detach();
 
         Self {
+            id,
+            title,
+            profile,
             session,
             error,
-            shell,
             cwd,
             palette,
             font_family,
             font_size,
+            last_cols: 100,
+            last_rows: 20,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -65,12 +80,39 @@ impl TerminalView {
         self.palette = palette;
     }
 
+    pub fn set_font_size(&mut self, font_size: f32) {
+        self.font_size = font_size.clamp(10.0, 24.0);
+    }
+
+    pub fn is_exited(&self) -> bool {
+        self.session.as_ref().is_none_or(|s| s.is_exited())
+    }
+
+    pub fn clear(&self) {
+        if let Some(s) = &self.session {
+            s.clear_screen();
+        }
+    }
+
+    pub fn kill(&mut self) {
+        if let Some(old) = self.session.take() {
+            old.kill();
+        }
+    }
+
     pub fn restart(&mut self, new_cwd: &Path) {
         self.cwd = new_cwd.to_path_buf();
         if let Some(old) = self.session.take() {
             old.kill();
         }
-        match TerminalSession::spawn(&self.shell, &self.cwd, 120, 22) {
+        let arg_refs: Vec<&str> = self.profile.args.iter().map(|s| s.as_str()).collect();
+        match TerminalSession::spawn_with_args(
+            &self.profile.executable,
+            &arg_refs,
+            &self.cwd,
+            self.last_cols.max(40),
+            self.last_rows.max(8),
+        ) {
             Ok(s) => {
                 self.session = Some(Arc::new(s));
                 self.error = None;
@@ -87,6 +129,43 @@ impl TerminalView {
         }
     }
 
+    fn apply_pixel_size(&mut self, width_px: f32, height_px: f32) {
+        let usable_w = (width_px - 24.0).max(160.0);
+        let usable_h = (height_px - 16.0).max(60.0);
+        // Consolas / 等宽字体经验字符宽高比例
+        let char_w = (self.font_size * 0.56).max(6.0);
+        let line_h = (self.font_size * 1.38).max(14.0);
+        let cols = (usable_w / char_w).floor().clamp(24.0, 260.0) as u16;
+        let rows = (usable_h / line_h).floor().clamp(5.0, 120.0) as u16;
+        if cols != self.last_cols || rows != self.last_rows {
+            self.last_cols = cols;
+            self.last_rows = rows;
+            if let Some(session) = &self.session {
+                let _ = session.resize(cols, rows);
+            }
+        }
+    }
+
+    fn on_scroll_wheel(
+        &mut self,
+        ev: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let delta_lines = match ev.delta {
+            ScrollDelta::Lines(p) => p.y.round() as i32,
+            ScrollDelta::Pixels(p) => (f32::from(p.y) / (self.font_size * 1.38)).round() as i32,
+        };
+        if delta_lines != 0 {
+            session.scroll_lines(delta_lines * 2);
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else {
             return;
@@ -94,11 +173,17 @@ impl TerminalView {
         let mods = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
 
+        // 放行工作台级终端快捷键（Ctrl+`、Ctrl+Shift+`、Ctrl+J）
+        if mods.control && (key == "`" || (key.eq_ignore_ascii_case("j") && !mods.shift)) {
+            return;
+        }
+
         // 粘贴快捷键 Ctrl+V / Ctrl+Shift+V
         if mods.control && key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
+                session.scroll_to_bottom();
                 let _ = session.write_str(&text);
             }
             cx.stop_propagation();
@@ -106,9 +191,10 @@ impl TerminalView {
         }
 
         // Ctrl+字母控制字符（如 Ctrl+C = 0x03, Ctrl+D = 0x04, Ctrl+L = 0x0C）
-        if mods.control && !mods.alt && key.len() == 1 {
+        if mods.control && !mods.alt && !mods.shift && key.len() == 1 {
             let ch = key.as_bytes()[0].to_ascii_lowercase();
             if ch.is_ascii_lowercase() {
+                session.scroll_to_bottom();
                 let ctrl_byte = ch - b'a' + 1;
                 let _ = session.write_bytes(&[ctrl_byte]);
                 cx.stop_propagation();
@@ -134,12 +220,14 @@ impl TerminalView {
         };
 
         if let Some(bytes) = seq {
+            session.scroll_to_bottom();
             let _ = session.write_bytes(bytes);
             cx.stop_propagation();
         } else if let Some(ch) = &ev.keystroke.key_char
             && !mods.control
             && !mods.alt
         {
+            session.scroll_to_bottom();
             let _ = session.write_str(ch);
             cx.stop_propagation();
         }
@@ -172,8 +260,12 @@ impl Render for TerminalView {
                 .size_full()
                 .bg(bg)
                 .p_3()
+                .flex()
+                .items_center()
+                .gap_2()
                 .text_xs()
                 .text_color(danger)
+                .child(gles_icon(GlesIcon::AlertCircle, 14.0))
                 .child(format!("终端启动失败：{err}"))
                 .into_any_element();
         }
@@ -183,26 +275,45 @@ impl Render for TerminalView {
         };
 
         let snap = session.snapshot(p.is_dark);
+        let entity = cx.entity().downgrade();
+        let size_tracker = canvas(
+            move |bounds, _window, cx| {
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                let _ = entity.update(cx, |this, _| {
+                    this.apply_pixel_size(w, h);
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let scrolled_up = snap.display_offset > 0;
 
         div()
-            .id("gles-terminal-surface")
+            .id(("gles-terminal-surface", self.id))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.focus_handle.focus(window, cx);
             }))
+            .relative()
             .size_full()
             .bg(bg)
             .px_3()
             .py_2()
-            .overflow_y_scroll()
+            .overflow_hidden()
             .font_family(self.font_family.clone())
             .text_size(px(self.font_size))
             .line_height(px(self.font_size * 1.38))
             .flex()
             .flex_col()
+            .child(size_tracker)
             .children(snap.lines.into_iter().enumerate().map(|(row_idx, line)| {
-                let is_cursor_row = focused && row_idx == snap.cursor_row && !snap.exited;
+                let is_cursor_row =
+                    focused && !scrolled_up && row_idx == snap.cursor_row && !snap.exited;
                 div()
                     .w_full()
                     .min_h(px(self.font_size * 1.35))
@@ -224,13 +335,42 @@ impl Render for TerminalView {
                         d.child(div().w(px(7.0)).h(px(self.font_size)).bg(accent))
                     })
             }))
+            .when(scrolled_up, |d| {
+                d.child(
+                    div()
+                        .id(("term-scroll-bottom", self.id))
+                        .absolute()
+                        .bottom(px(8.0))
+                        .right(px(12.0))
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .bg(to_hsla(p.rail))
+                        .border_1()
+                        .border_color(accent)
+                        .text_size(px(11.0))
+                        .text_color(accent)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            if let Some(s) = &this.session {
+                                s.scroll_to_bottom();
+                            }
+                            cx.notify();
+                        }))
+                        .child("回到底部"),
+                )
+            })
             .when(snap.exited, |d| {
                 d.child(
                     div()
                         .mt_2()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .text_xs()
                         .text_color(muted)
-                        .child("终端进程已退出，点击面板右上角“重启终端”可重新启动。"),
+                        .child(gles_icon(GlesIcon::Info, 13.0))
+                        .child("终端进程已退出，点击工具栏重启按钮可重新启动。"),
                 )
             })
             .into_any_element()

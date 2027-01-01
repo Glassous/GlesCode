@@ -8,6 +8,7 @@ use gles_core::theme::GlesPalette;
 use gles_installer_core::{
     Progress, System, UninstallOptions, schedule_self_delete, uninstall,
 };
+use glescode_gui::icons::{GlesAssetSource, GlesIcon, gles_icon};
 use glescode_gui::theme::{apply_palette_to_component_theme, to_hsla};
 use glescode_gui::win32_util::is_system_dark_mode;
 use gpui::prelude::*;
@@ -230,11 +231,14 @@ impl Render for UninstallWizard {
                                     this.delete_user_data = !this.delete_user_data;
                                     cx.notify();
                                 }))
-                                .child(div().text_color(accent).child(if self.delete_user_data {
-                                    "☑"
-                                } else {
-                                    "☐"
-                                }))
+                                .child(div().text_color(accent).child(gles_icon(
+                                    if self.delete_user_data {
+                                        GlesIcon::CheckSquare
+                                    } else {
+                                        GlesIcon::SquareUnchecked
+                                    },
+                                    15.0,
+                                )))
                                 .child(
                                     div()
                                         .flex()
@@ -385,7 +389,9 @@ fn main() {
         }
     }
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application()
+        .with_assets(GlesAssetSource)
+        .run(move |cx: &mut App| {
         gpui_component::init(cx);
         let bounds = Bounds::centered(None, size(px(600.0), px(460.0)), cx);
         cx.open_window(

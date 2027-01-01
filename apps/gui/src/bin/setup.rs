@@ -12,6 +12,7 @@ use gles_installer_core::{
     install, payload_uncompressed_size, validate_install_dir,
 };
 use glescode_gui::folder_picker::{FolderPickerView, PickMode};
+use glescode_gui::icons::{GlesAssetSource, GlesIcon, gles_icon};
 use glescode_gui::theme::{apply_palette_to_component_theme, to_hsla, to_hsla_alpha};
 use glescode_gui::win32_util::is_system_dark_mode;
 use gpui::prelude::*;
@@ -348,7 +349,8 @@ impl Render for SetupWizard {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(if done { "✓".to_string() } else { (i + 1).to_string() }),
+                                    .when(done, |d| d.child(gles_icon(GlesIcon::Check, 12.0)))
+                                    .when(!done, |d| d.child((i + 1).to_string())),
                             )
                             .child(
                                 div()
@@ -462,7 +464,14 @@ impl Render for SetupWizard {
                                             .flex()
                                             .items_start()
                                             .gap_3()
-                                            .child(div().text_sm().text_color(accent).child(if checked { "☑" } else { "☐" }))
+                                            .child(div().text_color(accent).child(gles_icon(
+                                                if checked {
+                                                    GlesIcon::CheckSquare
+                                                } else {
+                                                    GlesIcon::SquareUnchecked
+                                                },
+                                                15.0,
+                                            )))
                                             .child(
                                                 div()
                                                     .flex()
@@ -562,7 +571,14 @@ impl Render for SetupWizard {
                                                 this.launch_after = !this.launch_after;
                                                 cx.notify();
                                             }))
-                                            .child(div().text_color(accent).child(if self.launch_after { "☑" } else { "☐" }))
+                                            .child(div().text_color(accent).child(gles_icon(
+                                                if self.launch_after {
+                                                    GlesIcon::CheckSquare
+                                                } else {
+                                                    GlesIcon::SquareUnchecked
+                                                },
+                                                15.0,
+                                            )))
                                             .child(div().text_sm().child("立即启动 GlesCode")),
                                     )
                                     .into_any_element(),
@@ -723,7 +739,9 @@ fn main() {
         std::process::exit(0);
     }
 
-    gpui_platform::application().run(|cx: &mut App| {
+    gpui_platform::application()
+        .with_assets(GlesAssetSource)
+        .run(|cx: &mut App| {
         gpui_component::init(cx);
         let bounds = Bounds::centered(None, size(px(900.0), px(620.0)), cx);
         cx.open_window(

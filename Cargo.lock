@@ -2054,6 +2054,7 @@ dependencies = [
  "gpui-component",
  "gpui_platform",
  "parking_lot 0.13.0",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "windows 0.62.2",

@@ -3,6 +3,7 @@ use gles_git::{DiffKind, FileDiff};
 use gpui::prelude::*;
 use gpui::{AnyElement, div, px};
 
+use crate::icons::{GlesIcon, gles_icon};
 use crate::theme::{to_hsla, to_hsla_alpha};
 
 /// 在 GPUI 中渲染高精度并排（Side-by-Side）与内联（Inline）代码 Diff 视图。
@@ -47,8 +48,13 @@ pub fn render_diff_view(
                 )
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .text_color(muted)
-                        .child(format!("{} ↔ {}", diff.old_label, diff.new_label)),
+                        .child(diff.old_label.clone())
+                        .child(gles_icon(GlesIcon::ArrowLeftRight, 12.0))
+                        .child(diff.new_label.clone()),
                 ),
         )
         .child(

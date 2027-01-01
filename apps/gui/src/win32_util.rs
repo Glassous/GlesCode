@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, GetLogicalDrives, GetVolumeInformationW,
@@ -19,7 +19,9 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 #[cfg(windows)]
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsZoomed, MB_ICONERROR, MB_OK, MessageBoxW, SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync,
+};
 #[cfg(windows)]
 use windows::core::{GUID, PCWSTR};
 
@@ -212,4 +214,45 @@ pub fn is_hidden_entry(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with('.'))
+}
+
+#[cfg(windows)]
+fn extract_hwnd(window: &gpui::Window) -> Option<HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => {
+            Some(HWND(win32.hwnd.get() as *mut std::ffi::c_void))
+        }
+        _ => None,
+    }
+}
+
+/// 判断窗口当前是否处于最大化状态（直接查询 Win32 `IsZoomed`）。
+pub fn is_window_maximized(window: &gpui::Window) -> bool {
+    #[cfg(windows)]
+    {
+        if let Some(hwnd) = extract_hwnd(window) {
+            return unsafe { IsZoomed(hwnd).as_bool() };
+        }
+    }
+    window.is_maximized()
+}
+
+/// 切换窗口最大化/还原状态。
+///
+/// 绕过 `gpui_platform_windows 0.3.0` 中 `zoom()` 只调用 `SW_MAXIMIZE` 而不切回 `SW_RESTORE` 的缺陷。
+pub fn toggle_window_maximize(window: &gpui::Window) {
+    #[cfg(windows)]
+    {
+        if let Some(hwnd) = extract_hwnd(window) {
+            unsafe {
+                let zoomed = IsZoomed(hwnd).as_bool();
+                let cmd = if zoomed { SW_RESTORE } else { SW_MAXIMIZE };
+                let _ = ShowWindowAsync(hwnd, cmd);
+            }
+            return;
+        }
+    }
+    window.zoom_window();
 }
