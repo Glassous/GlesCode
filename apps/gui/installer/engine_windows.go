@@ -115,8 +115,8 @@ func emitStep(fn func(Progress), pct int, step, detail string) {
 	}
 }
 
-// Install 执行完整安装：关闭旧进程、解压负载、写注册表/快捷方式/PATH 并记录清单。
-func Install(ctx context.Context, sys *System, opts Options, version string, payload []byte, closeRunning bool, onProgress func(Progress)) (*Manifest, error) {
+// Install 执行完整安装：关闭旧进程、解压负载、保存清单并写入系统集成信息。
+func Install(ctx context.Context, sys *System, opts Options, version string, payload []byte, closeRunning bool, onProgress func(Progress)) (manifest *Manifest, installErr error) {
 	if len(payload) == 0 {
 		return nil, errors.New("安装包未嵌入负载文件，请重新构建安装程序")
 	}
@@ -143,7 +143,8 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 	}
 
 	oldManifest, _ := sys.loadManifest()
-	if err := validatePayloadOwnership(payload, absDir, oldManifest); err != nil {
+	replacements, err := validatePayloadOwnership(payload, absDir, oldManifest)
+	if err != nil {
 		return nil, err
 	}
 	if closeRunning {
@@ -153,7 +154,25 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 
 	emitStep(onProgress, 2, "解压文件", "正在释放程序文件")
 	var lastPct = -1
-	written, created, _, err := extractZip(ctx, payload, absDir, func(done, total int64, current string) {
+	var changes payloadChanges
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if err := changes.finish(false); err != nil {
+			installErr = errors.Join(installErr, fmt.Errorf("清理或恢复安装文件失败：%w", err))
+		}
+	}()
+	for _, target := range replacements {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := changes.backup(absDir, target); err != nil {
+			return nil, err
+		}
+	}
+	written, err := changes.extractZip(ctx, payload, absDir, func(done, total int64, current string) {
 		pct := 2
 		if total > 0 {
 			pct = 2 + int(done*86/total)
@@ -164,13 +183,54 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 		}
 	})
 	if err != nil {
-		rollbackCreated(created, absDir)
 		if errors.Is(err, context.Canceled) {
 			return nil, errors.New("安装已取消")
 		}
 		return nil, fmt.Errorf("解压程序文件失败：%w", err)
 	}
 
+	// 清单写入失败时，系统集成尚未改变，文件由上面的延迟操作恢复。
+	var extensions []string
+	if opts.FileAssoc {
+		extensions = CodeExtensions
+	}
+	sort.Strings(written)
+	m := &Manifest{
+		Version:         version,
+		InstallDir:      absDir,
+		Options:         opts,
+		Files:           written,
+		ExtensionsAdded: extensions,
+	}
+	if err := sys.saveManifest(m); err != nil {
+		return nil, fmt.Errorf("保存安装清单失败：%w", err)
+	}
+
+	emitStep(onProgress, 90, "系统集成", "正在写入环境变量与右键菜单")
+	added, err := sys.applyRegistry(opts, absDir, version, uint32(totalBytes/1024))
+	pathAdded := false
+	if err == nil && opts.AddToPath {
+		pathAdded, err = sys.updateUserPath(absDir, false)
+	}
+	if err == nil {
+		err = sys.applyShortcuts(opts, absDir)
+	}
+	if err != nil {
+		if pathAdded {
+			_, pathErr := sys.updateUserPath(absDir, true)
+			err = errors.Join(err, pathErr)
+		}
+		err = errors.Join(err, sys.removeRegistry(added))
+		if oldManifest != nil {
+			err = errors.Join(err, sys.saveManifest(oldManifest))
+			_, regErr := sys.applyRegistry(oldManifest.Options, oldManifest.InstallDir, oldManifest.Version, 0)
+			err = errors.Join(err, regErr, sys.applyShortcuts(oldManifest.Options, oldManifest.InstallDir))
+		} else {
+			err = errors.Join(err, os.Remove(sys.manifestPath()))
+		}
+		return nil, fmt.Errorf("写入系统集成信息失败：%w", err)
+	}
+	committed = true
 	// 覆盖安装时删除旧包中本次已不存在的文件。
 	newSet := map[string]bool{}
 	for _, rel := range written {
@@ -184,43 +244,11 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 		}
 	}
 
-	emitStep(onProgress, 90, "系统集成", "正在写入环境变量与右键菜单")
-	var added []string
-	added, err = sys.applyRegistry(opts, absDir, version, uint32(totalBytes/1024))
-	if err == nil && opts.AddToPath {
-		_, err = sys.updateUserPath(absDir, false)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("写入系统集成信息失败：%w", err)
-	}
-	if err := sys.applyShortcuts(opts, absDir); err != nil {
-		_ = sys.removeRegistry(added)
-		rollbackCreated(created, absDir)
-		return nil, err
-	}
-
-	sort.Strings(written)
-	m := &Manifest{
-		Version:         version,
-		InstallDir:      absDir,
-		Options:         opts,
-		Files:           written,
-		ExtensionsAdded: added,
-	}
-	if err := sys.saveManifest(m); err != nil {
-		return nil, fmt.Errorf("保存安装清单失败：%w", err)
+	if err := changes.finish(true); err != nil {
+		return m, fmt.Errorf("安装已完成，但清理旧文件备份失败：%w", err)
 	}
 	emitStep(onProgress, 100, "安装完成", "GlesCode 已准备就绪")
 	return m, nil
-}
-
-func rollbackCreated(created []string, root string) {
-	for i := len(created) - 1; i >= 0; i-- {
-		rel, err := filepath.Rel(root, created[i])
-		if err == nil {
-			_ = removeOwnedFile(root, rel)
-		}
-	}
 }
 
 // Uninstall 移除程序文件、注册表、PATH 与快捷方式；是否删除用户数据由 uopts 决定。

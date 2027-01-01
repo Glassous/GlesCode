@@ -203,7 +203,7 @@ func TestZipSlipRejected(t *testing.T) {
 	}
 	_ = zw.Close()
 	dest := t.TempDir()
-	_, _, _, err := extractZip(context.Background(), buf.Bytes(), dest, nil)
+	_, err := new(payloadChanges).extractZip(context.Background(), buf.Bytes(), dest, nil)
 	if err == nil {
 		t.Fatal("expected zip slip to be rejected")
 	}
@@ -418,4 +418,81 @@ func TestUpgradeRejectsUnownedFileCollision(t *testing.T) {
 		t.Fatal("upgrade overwrote unowned file")
 	}
 	assertSentinel(t, keep)
+}
+
+func TestUpgradePreservesExternalHardLink(t *testing.T) {
+	s := testSystem(t)
+	root := t.TempDir()
+	dir := filepath.Join(root, "App")
+	install := func() {
+		t.Helper()
+		if _, err := Install(context.Background(), s, Options{Dir: dir}, "1", makeTestPayload(t), false, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	install()
+	outside := filepath.Join(root, "notes.txt")
+	writeSentinel(t, outside)
+	target := filepath.Join(dir, "GlesCode.exe")
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(outside, target); err != nil {
+		t.Fatal(err)
+	}
+	install()
+	assertSentinel(t, outside)
+	if b, err := os.ReadFile(target); err != nil || string(b) != "exe" {
+		t.Fatalf("replacement: %q %v", b, err)
+	}
+}
+
+func TestManifestFailureAllowsRetry(t *testing.T) {
+	s := testSystem(t)
+	dir := filepath.Join(t.TempDir(), "App")
+	opts := Options{Dir: dir, AddToPath: true, DesktopShortcut: true}
+	install := func(version string) error {
+		_, err := Install(context.Background(), s, opts, version, makeTestPayload(t), false, nil)
+		return err
+	}
+	// 清单目标被目录占用，解压成功后无法提交清单。
+	if err := os.MkdirAll(s.manifestPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := install("1"); err == nil || !strings.Contains(err.Error(), "保存安装清单失败") {
+		t.Fatalf("expected manifest error: %v", err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("install residue: %v %v", files, err)
+	}
+	if _, ok := s.installedLocation(); ok || s.RemainingShortcutsForTest() {
+		t.Fatal("unexpected system integration")
+	}
+	if err := os.Remove(s.manifestPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := install("1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 覆盖安装时清单只读，原文件和旧清单都必须保留。
+	target := filepath.Join(dir, "GlesCode.exe")
+	writeSentinel(t, target)
+	if err := os.Chmod(s.manifestPath(), 0400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(s.manifestPath(), 0600) })
+	if err := install("2"); err == nil || !strings.Contains(err.Error(), "保存安装清单失败") {
+		t.Fatalf("expected upgrade error: %v", err)
+	}
+	assertSentinel(t, target)
+	if m, err := s.loadManifest(); err != nil || m.Version != "1" {
+		t.Fatalf("old manifest: %v %v", m, err)
+	}
+	if err := os.Chmod(s.manifestPath(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Uninstall(context.Background(), s, dir, UninstallOptions{}, nil); err != nil {
+		t.Fatal(err)
+	}
 }

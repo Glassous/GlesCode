@@ -76,42 +76,45 @@ func removeOwnedFile(root, rel string) error {
 	return nil
 }
 
-func validatePayloadOwnership(payload []byte, root string, old *Manifest) error {
+func validatePayloadOwnership(payload []byte, root string, old *Manifest) (replacements []string, err error) {
 	owned := map[string]bool{}
 	if old != nil && sameInstallDir(old.InstallDir, root) {
 		for _, rel := range old.Files {
 			path, err := ownedFilePath(root, rel)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			owned[strings.ToLower(path)] = true
 		}
 	}
 	zr, err := zip.NewReader(bytes.NewReader(payload), int64(len(payload)))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, f := range zr.File {
 		rel, err := safeZipRel(f.Name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		path := filepath.Join(root, rel)
 		if err := checkNoReparse(path); err != nil {
-			return err
+			return nil, err
 		}
 		if f.FileInfo().IsDir() {
 			continue
 		}
 		path, err = ownedFilePath(root, rel)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if _, err := os.Lstat(path); err == nil && !owned[strings.ToLower(path)] {
-			return fmt.Errorf("安装包会覆盖非 GlesCode 文件：%s", path)
-		} else if err != nil && !os.IsNotExist(err) {
-			return err
+		if _, err := os.Lstat(path); err == nil {
+			if !owned[strings.ToLower(path)] {
+				return nil, fmt.Errorf("安装包会覆盖非 GlesCode 文件：%s", path)
+			}
+			replacements = append(replacements, path)
+		} else if !os.IsNotExist(err) {
+			return nil, err
 		}
 	}
-	return nil
+	return replacements, nil
 }

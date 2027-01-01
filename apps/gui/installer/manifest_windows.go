@@ -3,6 +3,7 @@ package installer
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,15 +33,18 @@ func (s *System) saveManifest(m *Manifest) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.manifestPath() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
+	f, err := os.CreateTemp(s.userDataDir(), ".install-*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, s.manifestPath()); err != nil {
-		_ = os.Remove(s.manifestPath())
-		err = os.Rename(tmp, s.manifestPath())
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	_, writeErr := f.Write(b)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
 	}
-	return err
+	// 替换失败时保留原清单。
+	return os.Rename(tmp, s.manifestPath())
 }
 
 func runDetachedPowerShell(script string) {
