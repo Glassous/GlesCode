@@ -1,11 +1,10 @@
-name: Windows installer tests
+name: Windows GUI and installer tests
 
 on:
   pull_request:
     paths:
-      - 'apps/gui/installer/**'
-      - 'apps/gui/go.mod'
-      - 'apps/gui/go.sum'
+      - 'apps/gui/**'
+      - 'build.ps1'
       - '.github/workflows/installer-tests.yml'
 
 permissions:
@@ -21,9 +20,14 @@ jobs:
         with:
           go-version-file: apps/gui/go.mod
           cache-dependency-path: apps/gui/go.sum
-      - name: Test installer in disposable directories
-        run: go -C apps/gui test ./installer -count=1 -timeout 3m
-      - name: Build setup and uninstall entry points
+      - name: Vet Go packages
+        run: go -C apps/gui vet ./...
+      - name: Run Go tests in disposable directories
+        run: go -C apps/gui test ./... -count=1 -timeout 3m
+      - name: Build GUI, installer and tooling entry points
         run: |
+          go -C apps/gui build .
           go -C apps/gui build ./installer/setup
           go -C apps/gui build ./installer/uninstall
+          go -C apps/gui build ./installer/pack
+          go -C apps/gui build ./tools/syso

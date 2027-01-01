@@ -462,7 +462,7 @@ func TestManifestFailureAllowsRetry(t *testing.T) {
 	if err := install("1"); err == nil || !strings.Contains(err.Error(), "保存安装清单失败") {
 		t.Fatalf("expected manifest error: %v", err)
 	}
-	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+	if files, err := os.ReadDir(dir); (err != nil && !os.IsNotExist(err)) || len(files) != 0 {
 		t.Fatalf("install residue: %v %v", files, err)
 	}
 	if _, ok := s.installedLocation(); ok || s.RemainingShortcutsForTest() {
@@ -494,5 +494,100 @@ func TestManifestFailureAllowsRetry(t *testing.T) {
 	}
 	if _, err := Uninstall(context.Background(), s, dir, UninstallOptions{}, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestValidateInstallDirNoSideEffects(t *testing.T) {
+	s := testSystem(t)
+	base := t.TempDir()
+	target := filepath.Join(base, "nested", "new-dir", "GlesCode")
+	if err := validateInstallDir(s, target); err != nil {
+		t.Fatalf("validateInstallDir failed on new nested dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "nested")); !os.IsNotExist(err) {
+		t.Fatalf("validateInstallDir left directory behind: %v", err)
+	}
+}
+
+func TestUpgradeTogglePathAndMoveDir(t *testing.T) {
+	s := testSystem(t)
+	dirA := filepath.Join(t.TempDir(), "GlesA")
+	dirB := filepath.Join(t.TempDir(), "GlesB")
+	payload := makeTestPayload(t)
+
+	readPath := func() string {
+		t.Helper()
+		k, err := s.openKey(EnvironmentRel)
+		if err != nil {
+			return ""
+		}
+		defer k.Close()
+		v, _, _ := k.GetStringValue("Path")
+		return v
+	}
+
+	if _, err := Install(context.Background(), s, Options{Dir: dirA, AddToPath: true}, "0.1.0", payload, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := readPath(); !strings.Contains(strings.ToLower(got), strings.ToLower(dirA)) {
+		t.Fatalf("expected dirA in PATH, got %q", got)
+	}
+
+	// 同目录覆盖安装取消 AddToPath，应移除旧 PATH 条目。
+	if _, err := Install(context.Background(), s, Options{Dir: dirA, AddToPath: false}, "0.1.1", payload, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := readPath(); strings.Contains(strings.ToLower(got), strings.ToLower(dirA)) {
+		t.Fatalf("expected dirA removed from PATH, got %q", got)
+	}
+
+	// 恢复 dirA PATH 后跨目录安装到 dirB，应清理旧 dirA 并写入 dirB。
+	if _, err := Install(context.Background(), s, Options{Dir: dirA, AddToPath: true}, "0.1.2", payload, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(context.Background(), s, Options{Dir: dirB, AddToPath: true}, "0.1.3", payload, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.ToLower(readPath())
+	if strings.Contains(got, strings.ToLower(dirA)) {
+		t.Fatalf("old dirA still in PATH after moving install: %q", got)
+	}
+	if !strings.Contains(got, strings.ToLower(dirB)) {
+		t.Fatalf("new dirB missing from PATH: %q", got)
+	}
+}
+
+func TestProgIDDefaultIconAndCleanup(t *testing.T) {
+	s := testSystem(t)
+	dir := filepath.Join(t.TempDir(), "App")
+	_ = os.MkdirAll(dir, 0755)
+	added, err := s.applyRegistry(Options{Dir: dir, FileAssoc: true}, dir, "0.1.0", 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dk, err := s.openKey(ProgIDKeyRel + `\DefaultIcon`)
+	if err != nil {
+		t.Fatalf("missing DefaultIcon key: %v", err)
+	}
+	val, _, err := dk.GetStringValue("")
+	dk.Close()
+	want := filepath.Join(dir, "GlesCode.exe") + ",0"
+	if err != nil || val != want {
+		t.Fatalf("DefaultIcon = %q (err=%v), want %q", val, err, want)
+	}
+	if err := s.removeRegistry(added); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := s.openKey(ProgIDKeyRel + `\DefaultIcon`); err == nil {
+		k.Close()
+		t.Fatal("DefaultIcon key should be removed")
+	}
+}
+
+func TestDesktopDirNativeAPI(t *testing.T) {
+	s := DefaultSystem()
+	desk, err := s.desktopDir()
+	if err != nil || !filepath.IsAbs(desk) {
+		t.Fatalf("desktopDir() = %q, err=%v", desk, err)
 	}
 }

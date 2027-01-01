@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo"
 	"golang.org/x/sys/windows"
 
+	"glescode/folderpicker"
 	"glescode/installer"
 )
 
@@ -84,13 +85,13 @@ func (s *setupService) GetDefaults() Defaults {
 }
 
 func (s *setupService) BrowseDir(ctx context.Context, current string) (string, error) {
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent: mygo.CallerWindow(ctx), Title: "选择安装位置", Directory: true, DefaultPath: current,
+	return folderpicker.Pick(folderpicker.Options{
+		Parent:       mygo.CallerWindow(ctx),
+		Title:        "GlesCode · 选择安装位置",
+		DefaultPath:  current,
+		ConfirmLabel: "选择此目录",
+		Icon:         installer.IconPNG(),
 	})
-	if err != nil || len(paths) == 0 {
-		return "", err
-	}
-	return paths[0], nil
 }
 
 func (s *setupService) ValidateDir(dir string) string {
@@ -190,31 +191,42 @@ func (s *setupService) CloseInstaller(launch bool) {
 	mygo.App.Quit()
 }
 
-func parseArgs() (silent bool, dir string) {
-	for _, a := range os.Args[1:] {
+func parseArgs(args []string) (silent bool, dir string) {
+	for _, a := range args {
 		la := strings.ToLower(a)
 		if la == "/s" || la == "/silent" {
 			silent = true
 		} else if strings.HasPrefix(la, "/d=") || strings.HasPrefix(la, "-d=") {
-			dir = a[3:]
+			dir = strings.Trim(strings.TrimSpace(a[3:]), `"`)
 		}
 	}
 	return
 }
 
+func resolveSilentOptions(sys *installer.System, dirArg string) installer.Options {
+	m, oldDir := sys.ExistingInstall()
+	dir := dirArg
+	if dir == "" {
+		if oldDir != "" {
+			dir = oldDir
+		} else {
+			dir = installer.DefaultInstallDir()
+		}
+	}
+	opts := defaultOptions(dir)
+	if m != nil {
+		keep := m.Options
+		keep.Dir = dir
+		opts = keep
+	}
+	return opts
+}
+
 func main() {
-	silent, dirArg := parseArgs()
+	silent, dirArg := parseArgs(os.Args[1:])
 	if silent {
-		opts := defaultOptions(dirArg)
-		if dirArg == "" {
-			opts.Dir = installer.DefaultInstallDir()
-		}
 		sys := installer.DefaultSystem()
-		if m, _ := sys.ExistingInstall(); m != nil {
-			keep := m.Options
-			keep.Dir = opts.Dir
-			opts = keep
-		}
+		opts := resolveSilentOptions(sys, dirArg)
 		if _, err := installer.Install(context.Background(), sys, opts, version, payloadZip, true, nil); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

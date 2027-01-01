@@ -37,12 +37,13 @@ type ProgressPayload struct {
 var uninstallProgress = mygo.NewEvent[ProgressPayload]("uninstall-progress")
 
 type uninstallService struct {
-	mu         sync.Mutex
-	win        *mygo.Window
-	dir        string
-	running    bool
-	completed  bool
-	deleteData bool
+	mu                  sync.Mutex
+	win                 *mygo.Window
+	dir                 string
+	running             bool
+	completed           bool
+	deleteData          bool
+	selfDeleteScheduled bool
 }
 
 func (s *uninstallService) GetInfo() Info {
@@ -106,18 +107,23 @@ func (s *uninstallService) CloseOnly() {
 	mygo.App.Quit()
 }
 
-func (s *uninstallService) FinishUninstall() {
+func (s *uninstallService) scheduleSelfDeleteOnce() {
 	s.mu.Lock()
-	dir := s.dir
-	completed := s.completed
-	deleteData := s.deleteData
-	s.mu.Unlock()
-	if !completed {
+	if !s.completed || s.selfDeleteScheduled {
+		s.mu.Unlock()
 		return
 	}
+	dir := s.dir
+	deleteData := s.deleteData
+	s.selfDeleteScheduled = true
+	s.mu.Unlock()
 	if dir != "" {
 		installer.ScheduleSelfDelete(dir, deleteData)
 	}
+}
+
+func (s *uninstallService) FinishUninstall() {
+	s.scheduleSelfDeleteOnce()
 	mygo.App.Quit()
 }
 
@@ -170,7 +176,9 @@ func main() {
 			svc.mu.Unlock()
 			if busy {
 				e.PreventDefault()
+				return
 			}
+			svc.scheduleSelfDeleteOnce()
 		})
 		w.Page().LoadHTML(pageHTML, "")
 	})

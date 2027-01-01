@@ -20,11 +20,8 @@ func (s *System) desktopDir() (string, error) {
 	if s.DesktopDir != "" {
 		return s.DesktopDir, nil
 	}
-	out, err := powershell(`[Environment]::GetFolderPath('Desktop')`)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
+	// 使用原生 Win32 UTF-16 API，避免中文用户名下 PowerShell 控制台代码页乱码。
+	return windows.KnownFolderPath(windows.FOLDERID_Desktop, 0)
 }
 
 func powershell(script string) ([]byte, error) {
@@ -58,12 +55,18 @@ func (s *System) applyShortcuts(opts Options, dir string) error {
 	if err := os.MkdirAll(startDir, 0700); err != nil {
 		return err
 	}
-	desk, err := s.desktopDir()
-	if err != nil || desk == "" {
-		return fmt.Errorf("获取桌面目录失败：%w", err)
-	}
-	if err := os.MkdirAll(desk, 0700); err != nil {
-		return err
+	var deskLink string
+	if opts.DesktopShortcut {
+		desk, err := s.desktopDir()
+		if err != nil || desk == "" {
+			return fmt.Errorf("获取桌面目录失败：%w", err)
+		}
+		if err := os.MkdirAll(desk, 0700); err != nil {
+			return err
+		}
+		deskLink = filepath.Join(desk, AppName+".lnk")
+	} else if desk, err := s.desktopDir(); err == nil && desk != "" {
+		_ = os.Remove(filepath.Join(desk, AppName+".lnk"))
 	}
 	// WScript.Shell 在非中文 Windows 代码页上可能无法直接保存中文文件名。
 	// 先生成 ASCII 名称的临时快捷方式，再通过 Go 的 Unicode 文件 API 重命名。
@@ -81,11 +84,8 @@ func (s *System) applyShortcuts(opts Options, dir string) error {
 		{filepath.Join(startDir, "GlesCode.lnk"), exe},
 		{tmpLink, uninst},
 	}
-	deskLink := filepath.Join(desk, AppName+".lnk")
-	if opts.DesktopShortcut {
+	if opts.DesktopShortcut && deskLink != "" {
 		pairs = append(pairs, [2]string{deskLink, exe})
-	} else {
-		_ = os.Remove(deskLink)
 	}
 	if out, err := powershell(shortcutScript(pairs, icon)); err != nil {
 		return fmt.Errorf("创建快捷方式失败：%w（%s）", err, strings.TrimSpace(string(out)))

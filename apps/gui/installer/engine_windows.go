@@ -53,20 +53,47 @@ func validateInstallDir(sys *System, dir string) error {
 	if err := checkNoReparse(abs); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(abs, 0755); err != nil {
-		return fmt.Errorf("无法创建该目录（可能没有写入权限）：%w", err)
-	}
-	entries, err := os.ReadDir(abs)
-	if err != nil {
-		return err
-	}
-	if len(entries) != 0 {
-		m, err := sys.loadManifest()
-		if err != nil || !sameInstallDir(m.InstallDir, abs) || len(m.Files) == 0 {
-			return errors.New("请选择空目录，或现有 GlesCode 的安装目录")
+	probeDir := abs
+	info, err := os.Lstat(abs)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("目标路径不是目录：%s", abs)
 		}
+		entries, err := os.ReadDir(abs)
+		if err != nil {
+			return err
+		}
+		if len(entries) != 0 {
+			m, err := sys.loadManifest()
+			if err != nil || !sameInstallDir(m.InstallDir, abs) || len(m.Files) == 0 {
+				return errors.New("请选择空目录，或现有 GlesCode 的安装目录")
+			}
+		}
+	} else if os.IsNotExist(err) {
+		// 目录尚未创建时，向上查找最近已存在的祖先目录探测写权限，避免校验阶段残留空目录。
+		ancestor := filepath.Dir(abs)
+		for {
+			ai, aerr := os.Lstat(ancestor)
+			if aerr == nil {
+				if !ai.IsDir() {
+					return fmt.Errorf("上级路径不是目录：%s", ancestor)
+				}
+				probeDir = ancestor
+				break
+			}
+			if !os.IsNotExist(aerr) {
+				return fmt.Errorf("无法访问上级目录：%w", aerr)
+			}
+			parent := filepath.Dir(ancestor)
+			if parent == ancestor {
+				return fmt.Errorf("目标磁盘或上级目录不存在：%s", ancestor)
+			}
+			ancestor = parent
+		}
+	} else {
+		return fmt.Errorf("无法访问该目录：%w", err)
 	}
-	probe, err := os.CreateTemp(abs, ".gles-write-*")
+	probe, err := os.CreateTemp(probeDir, ".gles-write-*")
 	if err != nil {
 		return fmt.Errorf("该目录没有写入权限：%w", err)
 	}
@@ -164,6 +191,9 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 			installErr = errors.Join(installErr, fmt.Errorf("清理或恢复安装文件失败：%w", err))
 		}
 	}()
+	if err := changes.mkdir(absDir); err != nil {
+		return nil, fmt.Errorf("无法创建安装目录：%w", err)
+	}
 	for _, target := range replacements {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -209,8 +239,18 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 	emitStep(onProgress, 90, "系统集成", "正在写入环境变量与右键菜单")
 	added, err := sys.applyRegistry(opts, absDir, version, uint32(totalBytes/1024))
 	pathAdded := false
-	if err == nil && opts.AddToPath {
-		pathAdded, err = sys.updateUserPath(absDir, false)
+	pathRemovedCur := false
+	pathRemovedOld := false
+	movedDir := oldManifest != nil && oldManifest.InstallDir != "" && !sameInstallDir(oldManifest.InstallDir, absDir)
+	if err == nil {
+		if opts.AddToPath {
+			pathAdded, err = sys.updateUserPath(absDir, false)
+		} else {
+			pathRemovedCur, err = sys.updateUserPath(absDir, true)
+		}
+	}
+	if err == nil && movedDir {
+		pathRemovedOld, err = sys.updateUserPath(oldManifest.InstallDir, true)
 	}
 	if err == nil {
 		err = sys.applyShortcuts(opts, absDir)
@@ -218,6 +258,14 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 	if err != nil {
 		if pathAdded {
 			_, pathErr := sys.updateUserPath(absDir, true)
+			err = errors.Join(err, pathErr)
+		}
+		if pathRemovedCur {
+			_, pathErr := sys.updateUserPath(absDir, false)
+			err = errors.Join(err, pathErr)
+		}
+		if pathRemovedOld {
+			_, pathErr := sys.updateUserPath(oldManifest.InstallDir, false)
 			err = errors.Join(err, pathErr)
 		}
 		err = errors.Join(err, sys.removeRegistry(added))

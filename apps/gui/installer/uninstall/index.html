@@ -70,8 +70,10 @@ button:disabled { opacity:.45; cursor:default; }
     </section>
 
     <section id="doneView" class="hidden">
-      <h2 style="margin:6px 0 10px">卸载完成</h2>
+      <h2 id="doneTitle" style="margin:6px 0 10px">卸载完成</h2>
       <p class="sub" id="doneMsg">GlesCode 程序文件、快捷方式与注册表项已清理。</p>
+      <div class="err hidden" id="doneErr" style="margin:0 0 12px;user-select:text;word-break:break-word"></div>
+      <div class="path hidden" id="doneDir"></div>
       <p class="sub" id="cleanupHint" style="font-size:12px">点击“完成”或稍候几秒，安装目录与卸载程序将自动清除。</p>
     </section>
   </div>
@@ -119,21 +121,31 @@ button:disabled { opacity:.45; cursor:default; }
       }
     } else if (mode === 'done') {
       doFinish();
+    } else if (mode === 'error') {
+      mygo.call('Uninstaller.CloseOnly').catch(() => {});
     }
   };
 
   function showError(msg) {
+    clearInterval(timer);
     mode = 'error';
     $('uninstallErr').textContent = msg;
+    $('progressView').classList.add('hidden');
+    $('confirmView').classList.add('hidden');
+    $('doneView').classList.remove('hidden');
+    $('doneTitle').textContent = '卸载失败';
+    $('doneMsg').textContent = '卸载未能完成，已中止后续清理；现有文件保持在以下目录：';
+    $('doneErr').textContent = msg;
+    $('doneErr').classList.remove('hidden');
+    const dir = $('installDir').textContent;
+    if (dir) {
+      $('doneDir').textContent = dir;
+      $('doneDir').classList.remove('hidden');
+    }
+    $('cleanupHint').textContent = '点击“关闭”结束程序（不会执行目录自删）。';
+    $('hintText').textContent = '卸载未完成';
     $('actionBtn').disabled = false;
     $('actionBtn').textContent = '关闭';
-    $('cancelBtn').disabled = false;
-    mode = 'done';
-    $('doneView').classList.remove('hidden');
-    $('progressView').classList.add('hidden');
-    $('doneMsg').textContent = '卸载过程中出现问题，部分文件可能保留在上方目录。';
-    $('cleanupHint').textContent = '点击“关闭”结束程序（不会执行目录自删）。';
-    $('actionBtn').onclick = () => mygo.call('Uninstaller.CloseOnly');
     $('cancelBtn').classList.add('hidden');
   }
 

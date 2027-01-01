@@ -46,14 +46,15 @@ export function localize(root, read, write) {
   const host = 'out/vs/workbench/api/node/extensionHostProcess.js';
   const hook = 'async initializeLocalizedMessages(t){';
   const code = read(host);
+  if (code.includes('const glesBundles=')) throw Error('内置组件宿主已注入中文资源，请先重新解压运行时');
   if (code.split(hook).length !== 2) throw Error('无法定位内置组件翻译入口');
   const inject = 'if(t.isBuiltin){const messages=glesBundles[t.identifier.value.toLowerCase()];if(messages)this.bundleCache.set(t.identifier.value,{contents:messages});return}';
   write(host, 'const glesBundles='+JSON.stringify(bundles)+';\n'+code.replace(hook,hook+inject));
 }
 
 export function localizeWeb(code) {
-  const packages = Object.fromEntries(Object.entries(extensions).map(([id,data])=>[id,data.package]));
+  const packages = Object.fromEntries(Object.entries(extensions).map(([id,data])=>[id.toLowerCase(),data.package]));
   const hook = 'async localizeManifest(o,e,t){';
   if (!code.includes(hook)) throw Error('无法定位浏览器组件翻译入口');
-  return code.replace(hook,()=>hook+'t={...t,...('+JSON.stringify(packages)+')[o]};');
+  return code.replace(hook,()=>hook+'t={...t,...('+JSON.stringify(packages)+')[String(o).toLowerCase()]};');
 }

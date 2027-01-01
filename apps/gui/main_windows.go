@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	_ "embed"
 	"fmt"
 	"io"
 	"net/url"
@@ -13,16 +12,17 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"github.com/egoist/mygo"
 	"golang.org/x/sys/windows"
-)
 
-//go:embed icon.png
-var windowIcon []byte
+	"glescode/folderpicker"
+	"glescode/installer"
+)
 
 // Only integration-test builds capture the disposable fixture window.
 var smoke string
@@ -30,38 +30,63 @@ var smoke string
 // appVersion 由构建脚本通过 -ldflags -X 注入。
 var appVersion = "0.1.0"
 
+func windowTitle(folder string) string {
+	if folder == "" {
+		return "GlesCode"
+	}
+	clean := filepath.Clean(folder)
+	base := filepath.Base(clean)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return clean + " — GlesCode"
+	}
+	return base + " — GlesCode"
+}
+
 type glesService struct {
+	mu     sync.Mutex
 	origin string
 	token  string
+	folder string
 }
 
 func (s *glesService) OpenFolder(ctx context.Context) error {
 	w := mygo.CallerWindow(ctx)
 	p := mygo.CallerPage(ctx)
-	if w == nil || p == nil || s.origin == "" {
+	s.mu.Lock()
+	origin, token, cur := s.origin, s.token, s.folder
+	s.mu.Unlock()
+	if w == nil || p == nil || origin == "" {
 		return nil
 	}
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent:    w,
-		Directory: true,
-		Title:     "GlesCode · 打开项目文件夹",
+	chosen, err := folderpicker.Pick(folderpicker.Options{
+		Parent:       w,
+		Title:        "GlesCode · 打开项目文件夹",
+		DefaultPath:  cur,
+		ConfirmLabel: "打开文件夹",
+		Icon:         installer.IconPNG(),
 	})
-	if err != nil || len(paths) == 0 {
+	if err != nil || chosen == "" {
 		return err
 	}
-	folder, err := filepath.Abs(paths[0])
+	folder, err := filepath.Abs(chosen)
 	if err != nil {
 		return err
 	}
-	w.SetTitle(filepath.Base(folder) + " — GlesCode")
-	target := s.origin + "/?tkn=" + s.token + "&folder=" + url.QueryEscape("/"+filepath.ToSlash(folder))
+	s.mu.Lock()
+	s.folder = folder
+	s.mu.Unlock()
+	w.SetTitle(windowTitle(folder))
+	target := origin + "/?tkn=" + token + "&folder=" + url.QueryEscape("/"+filepath.ToSlash(folder))
 	return p.LoadURL(target)
 }
 
 func (s *glesService) OpenFile(ctx context.Context) error {
 	w := mygo.CallerWindow(ctx)
 	p := mygo.CallerPage(ctx)
-	if w == nil || p == nil || s.origin == "" {
+	s.mu.Lock()
+	origin, token := s.origin, s.token
+	s.mu.Unlock()
+	if w == nil || p == nil || origin == "" {
 		return nil
 	}
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -76,8 +101,11 @@ func (s *glesService) OpenFile(ctx context.Context) error {
 		return err
 	}
 	folder := filepath.Dir(filePath)
-	w.SetTitle(filepath.Base(folder) + " — GlesCode")
-	target := s.origin + "/?tkn=" + s.token + "&folder=" + url.QueryEscape("/"+filepath.ToSlash(folder)) + "&glesopen=" + url.QueryEscape(filepath.ToSlash(filePath))
+	s.mu.Lock()
+	s.folder = folder
+	s.mu.Unlock()
+	w.SetTitle(windowTitle(folder))
+	target := origin + "/?tkn=" + token + "&folder=" + url.QueryEscape("/"+filepath.ToSlash(folder)) + "&glesopen=" + url.QueryEscape(filepath.ToSlash(filePath))
 	return p.LoadURL(target)
 }
 
@@ -123,12 +151,12 @@ func main() {
 		}
 		job = handle
 		origin, _ := url.Parse(address)
+		svc.mu.Lock()
 		svc.origin = origin.Scheme + "://" + origin.Host
 		svc.token = token
-		title := "GlesCode"
-		if folder != "" {
-			title = filepath.Base(folder) + " — GlesCode"
-		}
+		svc.folder = folder
+		svc.mu.Unlock()
+		title := windowTitle(folder)
 		w := mygo.NewWindow(mygo.WindowOptions{
 			Width: 1280, Height: 820, MinWidth: 960, MinHeight: 600,
 			Title:           title,
@@ -139,7 +167,7 @@ func main() {
 			URL:             address,
 			Page:            mygo.PageOptions{TrustedOrigins: []string{origin.Scheme + "://" + origin.Host}},
 		})
-		_ = w.SetIcon(windowIcon)
+		_ = w.SetIcon(installer.IconPNG())
 		w.SetWindowButtonsTheme(mygo.ThemeSystem)
 		w.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
 			u, err := url.Parse(e.URL)
@@ -183,7 +211,13 @@ func start(folder, openFile string) (string, string, windows.Handle, error) {
 		return "", "", 0, err
 	}
 	root := filepath.Join(filepath.Dir(exe), "runtime")
-	data := filepath.Join(os.Getenv("LOCALAPPDATA"), "GlesCode", "server")
+	localAppData := os.Getenv("LOCALAPPDATA")
+	if localAppData == "" {
+		if home := os.Getenv("USERPROFILE"); home != "" {
+			localAppData = filepath.Join(home, "AppData", "Local")
+		}
+	}
+	data := filepath.Join(localAppData, "GlesCode", "server")
 	if smoke == "yes" {
 		data, _ = filepath.Abs(".cache/smoke")
 	}
@@ -227,26 +261,44 @@ func start(folder, openFile string) (string, string, windows.Handle, error) {
 		cmd.Wait()
 		return "", "", 0, err
 	}
-	ready := make(chan string, 1)
+	type startResult struct {
+		port string
+		tail string
+	}
+	ready := make(chan startResult, 1)
 	go func() {
 		defer cmd.Wait()
 		s := bufio.NewScanner(out)
+		s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		var lines []string
 		for s.Scan() {
-			if m := listenRE.FindStringSubmatch(s.Text()); m != nil {
-				ready <- m[1]
+			line := s.Text()
+			if m := listenRE.FindStringSubmatch(line); m != nil {
+				ready <- startResult{port: m[1]}
 				io.Copy(io.Discard, out)
 				return
 			}
+			trimmed := strings.TrimSpace(line)
+			lower := strings.ToLower(trimmed)
+			if trimmed != "" && !strings.Contains(lower, "tkn=") && !strings.Contains(lower, "token") {
+				if len(lines) >= 5 {
+					lines = lines[1:]
+				}
+				lines = append(lines, trimmed)
+			}
 		}
-		ready <- ""
+		ready <- startResult{tail: strings.Join(lines, "\n")}
 	}()
 	select {
-	case port := <-ready:
-		if port == "" {
+	case res := <-ready:
+		if res.port == "" {
+			if res.tail != "" {
+				return "", "", 0, fmt.Errorf("Code OSS 服务启动失败，请检查安装文件\n\n%s", res.tail)
+			}
 			return "", "", 0, fmt.Errorf("Code OSS 服务启动失败，请检查安装文件")
 		}
 		ok = true
-		u := "http://127.0.0.1:" + port + "/?tkn=" + token
+		u := "http://127.0.0.1:" + res.port + "/?tkn=" + token
 		if folder != "" {
 			u += "&folder=" + url.QueryEscape("/"+filepath.ToSlash(folder))
 		}

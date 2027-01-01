@@ -65,10 +65,22 @@ type System struct {
 }
 
 func DefaultSystem() *System {
+	local := os.Getenv("LOCALAPPDATA")
+	if local == "" {
+		if home := os.Getenv("USERPROFILE"); home != "" {
+			local = filepath.Join(home, "AppData", "Local")
+		}
+	}
+	roaming := os.Getenv("APPDATA")
+	if roaming == "" {
+		if home := os.Getenv("USERPROFILE"); home != "" {
+			roaming = filepath.Join(home, "AppData", "Roaming")
+		}
+	}
 	return &System{
 		Root:         registry.CURRENT_USER,
-		LocalAppData: os.Getenv("LOCALAPPDATA"),
-		AppData:      os.Getenv("APPDATA"),
+		LocalAppData: local,
+		AppData:      roaming,
 	}
 }
 

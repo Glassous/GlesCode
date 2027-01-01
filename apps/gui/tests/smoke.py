@@ -196,6 +196,18 @@ try:
         page.wait_for_timeout(3200)
         assert git('log','-1','--format=%s')=='preview test'
         print('COMMIT OK')
+
+        # 3. 验证 glesopen 原生 payload 打开带空格文件并清理地址栏参数
+        spaced = project / 'note with space.ts'
+        spaced.write_text('export const openedViaParam = 42\n')
+        from urllib.parse import quote
+        page.goto(f'http://127.0.0.1:{match[1]}/?tkn={token}&folder=/{quote(project.as_posix())}&glesopen={quote(spaced.as_posix())}')
+        page.locator('.tabs-container .tab', has_text='note with space.ts').first.wait_for(state='visible', timeout=18000)
+        page.wait_for_selector('.editor .view-line')
+        assert 'openedViaParam' in page.locator('.editor .view-lines').first.inner_text()
+        cur_search = page.evaluate('location.search')
+        assert 'glesopen' not in cur_search and 'payload' not in cur_search, f'url params not cleaned: {cur_search}'
+        print('GLESOPEN OK')
         browser.close()
 finally:
     sp.run(['taskkill','/pid',str(p.pid),'/T','/F'],stdout=sp.DEVNULL)

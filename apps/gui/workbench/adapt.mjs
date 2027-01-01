@@ -5,12 +5,80 @@ const root = fileURLToPath(new URL('../../../dist/runtime/', import.meta.url));
 const ui = 'out/vs/code/browser/workbench/workbench';
 const read = f => fs.readFileSync(root+f,'utf8');
 const write = (f,s) => fs.writeFileSync(root+f,s);
+
+const buildPalette = (paper, rail, text, accent, line, selected) => ({
+  'editor.background':paper, 'editor.foreground':text, 'sideBar.background':rail,
+  'activityBar.background':rail, 'activityBar.border':line, 'activityBar.activeBorder':accent,
+  'activityBar.foreground':accent, 'focusBorder':accent,
+  'activityBar.inactiveForeground':text, 'activityBar.activeBackground':selected,
+  'activityBarBadge.background':accent, 'activityBarBadge.foreground':paper,
+  'list.activeSelectionBackground':selected,'list.activeSelectionForeground':text,
+  'editorGroupHeader.tabsBackground':rail, 'editorGroupHeader.tabsBorder':line,
+  'tab.activeBackground':paper, 'tab.activeBorderTop':accent, 'tab.inactiveBackground':rail, 'tab.border':line,
+  'titleBar.activeBackground':rail, 'sideBar.border':line, 'panel.border':line,
+  'sideBarSectionHeader.background':rail, 'sideBarSectionHeader.border':line,
+  'sideBarTitle.foreground':text,'panelTitle.activeBorder':accent,
+  'list.hoverBackground':selected,'list.inactiveSelectionBackground':selected,
+  'titleBar.inactiveBackground':rail,'titleBar.activeForeground':text,
+  'titleBar.inactiveForeground':text,'titleBar.border':line,
+  'banner.background':selected,'banner.foreground':text,'banner.iconForeground':accent,
+  'button.background':accent, 'button.foreground':paper,
+  'button.hoverBackground':accent+'d8','badge.background':accent,'badge.foreground':paper,
+  'progressBar.background':accent, 'terminal.tab.activeBorder':accent,
+  'menu.selectionBackground':accent, 'menu.selectionForeground':paper,
+  'textLink.foreground':accent, 'textLink.activeForeground':accent,
+  'statusBar.border':line, 'statusBar.noFolderBackground':rail,
+  'statusBar.background':rail, 'statusBar.foreground':text,
+  'statusBar.focusBorder':accent, 'statusBarItem.focusBorder':accent,
+  'statusBarItem.remoteBackground':accent, 'statusBarItem.remoteForeground':paper,
+  'terminal.background':paper, 'panel.background':paper
+});
+const darkPalette = buildPalette('#15181E','#1D2129','#DFE6ED','#71DFCD','#303743','#27343A');
+const lightPalette = buildPalette('#FAF9F6','#F0EFEA','#233043','#1758A8','#DDDCD8','#DDE8F7');
+const colorCustomizations = { '[Dark Modern]': darkPalette, '[Light Modern]': lightPalette };
+
+function patchInlineColorMap(code, prefix, overrides) {
+  const parts = code.split(prefix);
+  if (parts.length !== 2) throw Error('无法定位工作台内置默认色表: ' + prefix);
+  const start = code.indexOf('{', code.indexOf(prefix));
+  let depth = 0, end = start;
+  for (; end < code.length; end++) {
+    const ch = code[end];
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) break; }
+  }
+  if (depth !== 0) throw Error('无法解析工作台内置默认色表边界: ' + prefix);
+  const jsonText = code.slice(start, end + 1).replace(/([{,])([A-Za-z_$][A-Za-z0-9_$]*):/g, '$1"$2":');
+  const merged = Object.assign(JSON.parse(jsonText), overrides);
+  return code.slice(0, start) + JSON.stringify(merged) + code.slice(end + 1);
+}
+
 localize(root, read, write);
+const startupThemeStyle = `<style id="gles-boot-theme">
+html,body{background:#FAF9F6;color:#233043}
+@media (prefers-color-scheme:dark){html,body{background:#15181E;color:#DFE6ED}}
+</style>`;
 write(ui+'.html', read(ui+'.html')
   .replace('<html>', '<html lang="zh-CN">')
+  .replace('<meta charset="utf-8" />', '<meta charset="utf-8" />\n\t\t' + startupThemeStyle)
   .replace(/<script type="module" src="{{WORKBENCH_NLS_URL}}"><\/script>/, '')
+  .replace('background-color: #f8f8f8;', 'background-color: #FAF9F6;')
+  .replace('color: #3b3b3b;', 'color: #233043;')
+  .replace('background-color: #1f1f1f;', 'background-color: #15181E;')
+  .replace('color: #cccccc;', 'color: #DFE6ED;')
   .replace('The editor failed to load','编辑器加载失败')
   .replace(/<p>A proxy,.*?<\/p>/,'<p>请检查本地服务与网络代理，然后重新打开 GlesCode。</p>'));
+
+// 将 GlesCode 配色直接合并入默认现代深/浅主题 JSON，确保加载前后完全一致且不影响第三方主题。
+for (const [themePath, palette] of [
+  ['extensions/theme-defaults/themes/dark_modern.json', darkPalette],
+  ['extensions/theme-defaults/themes/light_modern.json', lightPalette]
+]) {
+  const themeJson = JSON.parse(read(themePath));
+  themeJson.colors = { ...themeJson.colors, ...palette };
+  write(themePath, JSON.stringify(themeJson));
+}
+
 const product = JSON.parse(read('product.json'));
 if (!product.extensionsGallery?.serviceUrl) throw Error('上游 product.json 缺少 Open VSX extensionsGallery 配置');
 
@@ -31,6 +99,9 @@ for(const file of ['out/server-main.js',ui+'.js']){
  if(code.includes('/* GlesCode policy */')) throw Error('Re-extract runtime before patching');
  if(file===ui+'.js'){
   code=localizeWeb(code);
+  // 替换 workbench.js 内嵌的首帧默认深/浅色表，彻底消除加载主题扩展前先闪 Code OSS 原生色的问题。
+  code=patchInlineColorMap(code, 'var m9o={"actionBar.toggledBackground":"#383a49",', darkPalette);
+  code=patchInlineColorMap(code, ',g9o={"actionBar.toggledBackground":"#dddddd",', lightPalette);
   const mounted = 'e=t,mq.complete(t)';
   if(code.split(mounted).length!==2) throw Error('无法定位工作台启动入口');
   const mount=fs.readFileSync(new URL('./shell.js',import.meta.url),'utf8');
@@ -52,6 +123,7 @@ for(const file of ['out/server-main.js',ui+'.js']){
   if(!remoteKindMap['vscode.theme-defaults']) throw Error('未识别到内置主题扩展 theme-defaults');
   const workspaceCode=fs.readFileSync(new URL('./workspace.js',import.meta.url),'utf8')
     .replace('__GLES_PRODUCT_JSON__',()=>JSON.stringify(product))
+    .replace('__GLES_COLOR_CUSTOMIZATIONS__',()=>JSON.stringify(colorCustomizations))
     .replace('__GLES_REMOTE_KIND_MAP__',()=>JSON.stringify(remoteKindMap));
   code=code.replace(key,()=> 'let e=JSON.parse(o);('+workspaceCode+')(e);let t=NTs("vscode-secret-key-path")');
  } else {

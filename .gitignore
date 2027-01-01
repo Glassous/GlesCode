@@ -12,3 +12,4 @@ __pycache__/
 !/.env.example
 /.agents/local/
 /apps/gui/installer/setup/payload.zip
+**/rsrc_windows_*.syso

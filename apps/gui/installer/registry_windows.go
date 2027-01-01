@@ -14,20 +14,16 @@ func setDefault(k registry.Key, value string) error {
 }
 
 func writeShellCommand(s *System, rel, sub, label, icon, cmd string) error {
-	k, err := s.createKey(rel)
+	target := rel
+	if sub != "" {
+		// ProgID / Applications 的标准打开命令位于 <根键>\shell\open\command。
+		target = rel + `\` + sub
+	}
+	k, err := s.createKey(target)
 	if err != nil {
 		return err
 	}
-	defer func() { k.Close() }()
-	if sub != "" {
-		// ProgID / Applications 的标准打开命令位于 <根键>\shell\open\command。
-		k.Close()
-		k, err = s.createKey(rel + `\` + sub)
-		if err != nil {
-			return err
-		}
-		defer k.Close()
-	}
+	defer k.Close()
 	if err = setDefault(k, label); err != nil {
 		return err
 	}
@@ -108,8 +104,13 @@ func (s *System) applyRegistry(opts Options, dir, version string, estimatedKB ui
 			return nil, err
 		}
 		_ = setDefault(pk, "GlesCode 代码文件")
-		_ = pk.SetStringValue("Icon", icon)
 		pk.Close()
+		dk, err := s.createKey(ProgIDKeyRel + `\DefaultIcon`)
+		if err != nil {
+			return nil, err
+		}
+		_ = setDefault(dk, icon)
+		dk.Close()
 		ik, err := s.createKey(AppClassKeyRel)
 		if err != nil {
 			return nil, err
@@ -186,20 +187,6 @@ func (s *System) removeFileAssoc(exts []string) error {
 	)
 }
 
-func (s *System) deleteTree(rel string) error {
-	full := s.regPath(rel)
-	parentPath, leaf := "", full
-	if i := strings.LastIndexByte(full, '\\'); i >= 0 {
-		parentPath, leaf = full[:i], full[i+1:]
-	}
-	pk, err := registry.OpenKey(s.Root, parentPath, 0x10000|registry.ENUMERATE_SUB_KEYS)
-	if err != nil {
-		return nil
-	}
-	defer pk.Close()
-	return deleteTreeAt(pk, leaf)
-}
-
 func deleteTreeAt(parent registry.Key, sub string) error {
 	k, err := registry.OpenKey(parent, sub, registry.ENUMERATE_SUB_KEYS|0x10000)
 	if err != nil {
@@ -217,7 +204,7 @@ func (s *System) removeRegistry(exts []string) error {
 	_ = s.removeContextMenu()
 	_ = s.removeFileAssoc(exts)
 	_ = s.deleteSubKey(AppPathsKeyRel)
-	return s.deleteTree(UninstallKeyRel)
+	return s.deleteSubKey(UninstallKeyRel)
 }
 
 func (s *System) installedLocation() (string, bool) {

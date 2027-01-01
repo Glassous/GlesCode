@@ -116,6 +116,7 @@ summary { font-weight:600; }
           <button id="browseBtn">浏览...</button>
         </div>
         <div class="space" id="spaceInfo"></div>
+        <div class="notice" id="moveNotice" style="display:none"></div>
         <div class="err" id="dirErr"></div>
       </section>
 
@@ -168,6 +169,7 @@ summary { font-weight:600; }
   let defaults = null;
   let installing = false;
   let finished = false;
+  let failed = false;
   let cancelled = false;
   let runningConfirmed = false;
 
@@ -176,6 +178,22 @@ summary { font-weight:600; }
   const steps = [...document.querySelectorAll('#steps .step')];
 
   function mb(n) { return Math.max(1, Math.round(n / 1048576)) + ' MB'; }
+  function normDir(p) { return (p || '').trim().replace(/[\\/]+$/, '').toLowerCase(); }
+
+  function updateMoveNotice() {
+    const el = $('moveNotice');
+    if (defaults && defaults.installed && defaults.dir && normDir($('dirInput').value) !== normDir(defaults.dir)) {
+      el.textContent = `检测到现有安装位于 ${defaults.dir}。安装到新目录会自动清理旧目录的 PATH 条目，不会自动删除旧目录中的文件。`;
+      el.style.display = 'block';
+    } else {
+      el.style.display = 'none';
+    }
+  }
+
+  function resetRunningBanner() {
+    runningConfirmed = false;
+    $('runningBanner').style.display = 'none';
+  }
 
   function renderNav() {
     pages.forEach((p, i) => p.classList.toggle('show', i === cur));
@@ -185,27 +203,43 @@ summary { font-weight:600; }
     });
     const back = $('backBtn'), next = $('nextBtn'), cancel = $('cancelBtn');
     back.style.display = (cur === 1 || cur === 2) ? '' : 'none';
-    cancel.style.display = (cur < 3 || (cur === 3 && installing)) ? '' : 'none';
+    cancel.style.display = (cur < 3 || cur === 3) ? '' : 'none';
     cancel.disabled = installing && cancelled;
     next.disabled = false;
-    if (cur === 0) { next.textContent = '下一步'; $('footerHint').textContent = '无需管理员权限'; }
-    else if (cur === 1) { next.textContent = '下一步'; $('footerHint').textContent = ''; }
-    else if (cur === 2) { next.textContent = '安装'; $('footerHint').textContent = opts && opts.installed ? '将覆盖更新现有版本' : ''; }
-    else if (cur === 3) {
-      next.style.display = 'none';
-      $('footerHint').textContent = '正在写入文件，请稍候...';
+    if (cur === 0) {
+      next.style.display = '';
+      next.textContent = '下一步';
+      $('footerHint').textContent = '无需管理员权限';
+    } else if (cur === 1) {
+      next.style.display = '';
+      next.textContent = '下一步';
+      $('footerHint').textContent = '';
+    } else if (cur === 2) {
+      next.style.display = '';
+      next.textContent = '安装';
+      const sameExisting = defaults && defaults.installed && normDir($('dirInput').value) === normDir(defaults.dir);
+      $('footerHint').textContent = sameExisting ? '将覆盖更新现有版本' : '';
+    } else if (cur === 3) {
+      if (failed) {
+        next.style.display = '';
+        next.textContent = '返回修改';
+        cancel.disabled = false;
+      } else {
+        next.style.display = 'none';
+        $('footerHint').textContent = cancelled ? '正在取消并回滚新写入的文件...' : '正在写入文件，请稍候...';
+      }
     } else {
       next.style.display = '';
       next.textContent = '完成';
       cancel.style.display = 'none';
       $('footerHint').textContent = '';
     }
-    if (cur !== 3) next.style.display = '';
   }
 
   function go(n) {
+    if (n !== 2) resetRunningBanner();
     cur = n;
-    if (cur === 1) updateSpace();
+    if (cur === 1) { updateSpace(); updateMoveNotice(); }
     renderNav();
   }
 
@@ -216,23 +250,28 @@ summary { font-weight:600; }
     } catch (_) {}
   }
 
-  $('dirInput').addEventListener('input', () => { $('dirErr').textContent = ''; updateSpace(); });
+  $('dirInput').addEventListener('input', () => { $('dirErr').textContent = ''; resetRunningBanner(); updateSpace(); updateMoveNotice(); });
 
   $('browseBtn').onclick = async () => {
     try {
       const dir = await mygo.call('Setup.BrowseDir', $('dirInput').value.trim());
-      if (dir) { $('dirInput').value = dir; $('dirErr').textContent = ''; updateSpace(); }
+      if (dir) { $('dirInput').value = dir; $('dirErr').textContent = ''; resetRunningBanner(); updateSpace(); updateMoveNotice(); }
     } catch (e) { $('dirErr').textContent = String(e); }
   };
 
   $('backBtn').onclick = () => { if (cur > 1 && cur < 3) go(cur - 1); };
 
-  $('ignoreRunningBtn').onclick = () => { runningConfirmed = true; $('runningBanner').style.display = 'none'; };
+  $('ignoreRunningBtn').onclick = () => {
+    runningConfirmed = true;
+    $('runningBanner').style.display = 'none';
+    if (cur === 2 && !installing) startInstall();
+  };
 
   $('cancelBtn').onclick = async () => {
     if (installing) {
+      if (cancelled) return;
       cancelled = true;
-      $('footerHint').textContent = '正在取消并回滚新写入的文件...';
+      renderNav();
       await mygo.call('Setup.CancelInstall').catch(() => {});
     } else {
       await mygo.call('Setup.CloseInstaller', false);
@@ -255,11 +294,18 @@ summary { font-weight:600; }
         try {
           if (await mygo.call('Setup.IsRunning', target)) {
             $('runningBanner').style.display = 'block';
+            return;
           }
         } catch (_) {}
       }
       startInstall();
       return;
+    }
+    if (cur === 3 && failed) {
+      failed = false;
+      cancelled = false;
+      $('installErr').textContent = '';
+      return go(1);
     }
     if (cur === 4) {
       await mygo.call('Setup.CloseInstaller', finished && $('launchNow').checked);
@@ -267,6 +313,7 @@ summary { font-weight:600; }
   };
 
   async function startInstall() {
+    resetRunningBanner();
     opts = {
       dir: $('dirInput').value.trim(),
       addToPath: $('optPath').checked,
@@ -274,13 +321,13 @@ summary { font-weight:600; }
       fileAssoc: $('optAssoc').checked,
       desktopShortcut: $('optDesk').checked
     };
+    installing = true; finished = false; failed = false; cancelled = false;
     go(3);
     $('barFill').style.width = '0%';
     $('pctLabel').textContent = '0%';
+    $('stepLabel').textContent = '准备安装';
     $('detail').textContent = '';
     $('installErr').textContent = '';
-    installing = true; finished = false; cancelled = false;
-    $('nextBtn').style.display = 'none';
     try {
       await mygo.call('Setup.StartInstall', opts, true);
     } catch (e) {
@@ -290,13 +337,11 @@ summary { font-weight:600; }
   }
 
   function showInstallFailure(msg, isCancelled) {
-    $('nextBtn').style.display = '';
-    $('nextBtn').textContent = '返回修改';
-    $('nextBtn').onclick = () => location.reload();
-    $('cancelBtn').style.display = '';
+    failed = true;
     $('stepLabel').textContent = isCancelled ? '安装已取消' : '安装失败';
     $('installErr').textContent = msg;
     $('footerHint').textContent = '已清理本次新建的文件';
+    renderNav();
   }
 
   window.mygo.on('install-progress', p => {
