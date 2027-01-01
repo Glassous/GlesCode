@@ -1,0 +1,45 @@
+Third-Party Open Source Notices for GlesCode (Pure Rust Edition)
+
+GlesCode's original source code is licensed under the MIT License (see LICENSE).
+GlesCode incorporates the following third-party Rust crates under permissive open-source licenses:
+
+1. GPUI (gpui, gpui_platform) - Copyright (c) Zed Industries, Inc.
+   Licensed under the Apache License, Version 2.0
+   https://github.com/zed-industries/zed
+
+2. GPUI Kit / gpui-component - Copyright (c) Longbridge
+   Licensed under the Apache License, Version 2.0
+   https://github.com/longbridge/gpui-kit
+
+3. Wasmtime - Copyright (c) Bytecode Alliance
+   Licensed under the Apache License, Version 2.0 with LLVM Exception
+   https://github.com/bytecodealliance/wasmtime
+
+4. Alacritty Terminal (alacritty_terminal) - Copyright (c) Alacritty Contributors
+   Licensed under the Apache License, Version 2.0
+   https://github.com/alacritty/alacritty
+
+5. portable-pty - Copyright (c) Wez Furlong
+   Licensed under the MIT License
+
+6. Tree-sitter and language grammars - Copyright (c) Max Brunsfeld and contributors
+   Licensed under the MIT License
+
+7. Ropey - Copyright (c) Nathan Vegdahl
+   Licensed under the MIT License
+
+8. imara-diff - Copyright (c) Pascal Kuthe
+   Licensed under the Apache License, Version 2.0
+
+9. ripgrep crates (ignore, grep-searcher, grep-regex) - Copyright (c) Andrew Gallant
+   Licensed under Unlicense / MIT
+
+10. nucleo-matcher - Copyright (c) Pascal Kuthe
+    Licensed under the Mozilla Public License 2.0 (MPL-2.0)
+
+11. windows-rs (windows, windows-registry) - Copyright (c) Microsoft Corporation
+    Licensed under MIT / Apache-2.0
+
+Full Apache-2.0 text: https://www.apache.org/licenses/LICENSE-2.0
+Full MIT text: https://opensource.org/licenses/MIT
+Full MPL-2.0 text: https://www.mozilla.org/en-US/MPL/2.0/

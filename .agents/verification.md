@@ -1,35 +1,36 @@
 # 验证清单
 
-从仓库根目录运行命令。只改文档时检查链接、命令和暂存内容即可。修改运行时前先关闭正在使用该输出目录的 GlesCode。
+从仓库根目录运行命令。修改二进制产物前先关闭正在运行的 GlesCode 实例。
+
+## 核心与工作台检查
+
+```powershell
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+自动化测试覆盖：
+- `gles-core`：设置持久化、工作区信任持久化与子目录继承、CLI 含空格文件参数解析、色板与窗口标题。
+- `gles-editor`：Rope 文本编辑、CRLF/LF 保留、撤销/重做、页内查找与替换、LSP JSON-RPC 帧解析。
+- `gles-search`：临时目录 `.gitignore` 过滤、全局正则/全词搜索、`nucleo` 模糊文件跳转。
+- `gles-git`：临时 Git 仓库内验证状态读取、Diff 计算、暂存、提交与提交历史。
+- `gles-terminal`：在临时目录拉起真实 Windows ConPTY PowerShell 会话，执行命令并验证输出落盘与进程回收。
+- `gles-extensions`：构造本地 Zed 扩展（`extension.toml` + 主题 JSON + WASM 模块），验证 `wasmtime` 校验与主题解析加载。
 
 ## 窗口检查
 
 ```powershell
-go -C apps/gui vet ./...
 .\build.ps1
-New-Item -ItemType Directory -Force .cache/demo | Out-Null
-go -C apps/gui build -ldflags '-X main.smoke=yes' -o ../../dist/check.exe .
-.\dist\check.exe .cache/demo
+New-Item -ItemType Directory -Force .cache\demo | Out-Null
+.\dist\GlesCode.exe .cache\demo --data-dir .cache\smoke-data --smoke-screenshot .cache\smoke-ready.txt
 ```
 
-检查 `.cache/window.png` 是否显示真实工作台和正确的目录。测试版约 11 秒后截图并退出。只使用不含敏感信息的样例目录。确认该实例的 Node.js 服务和终端子进程已经退出。
+确认 `.cache\smoke-ready.txt` 生成且进程在退出后无残留子进程。手动打开样例仓库时检查：无文件夹欢迎页、未信任弹窗与受限横幅位置、左侧 4 图标活动栏、自绘目录选择器、未保存修改时切换深浅主题保内容、保存、Git Diff、终端命令、暂存与提交。
 
-## 工作台检查
+## 打包与安装检查
 
-```powershell
-python -m pip install playwright
-python -X utf8 apps/gui/tests/smoke.py
-```
-
-[smoke.py](../apps/gui/tests/smoke.py) 使用本机 Edge、简体中文命令名和默认 PowerShell。它创建临时仓库并在仓库内配置测试身份。脚本会验证无文件夹欢迎模式、未信任目录启动弹窗与横幅位置、左侧四图标活动栏、扩展视图与搜索框、标题栏与空白工作区入口、未保存时模拟深浅主题切换、保存、Diff、终端、暂存、提交以及 `glesopen` 参数打开含空格文件，并检查进程退出码。此测试不经过 MyGo 窗口。
-
-手动验证时，在样例仓库中保留一处未保存修改，切换左栏和系统主题，检查焦点、光标、内容及终端配色。确认扩展视图搜索可用、内置 Git 可展示提交历史，且 `Ctrl+,` / 命令面板可正常打开设置与管理工作区信任。
-
-## 打包检查
-
-运行 `.\build.ps1 -Installer`。核对安装包版本、`LICENSE`、`notices`、运行时目录以及 `GlesCode.exe`、`Uninstall.exe` 与 `release\GlesCode-*-setup.exe` 的 PE `.rsrc` 图标资源均已嵌入。在独立测试环境验证安装、启动、退出和卸载。记录实际执行的步骤，区分构建成功和安装测试通过。
-
+运行 `.\build.ps1 -Installer`。核对 `dist\GlesCode.exe`、`dist\Uninstall.exe` 与 `release\GlesCode-0.2.0-win-x64-setup.exe` 的 PE 图标资源已嵌入，且不再包含任何 `runtime/` 或 `node.exe`。
 
 ### 安装目录与卸载安全
 
-在隔离的 Windows 测试环境运行 `go -C apps/gui test ./... -count=1`。新安装只能选空目录，且目录校验阶段不得残留空目录；原安装目录的覆盖安装以安装清单为依据，不得覆盖未登记的文件，取消 `AddToPath` 或跨目录重装时应同步清理旧 PATH 条目。用临时目录验证 GUI 和 `/S`：安装后分别在根目录、runtime、notices 新建无关文件，卸载时不勾选删除个人数据，确认这些文件、目录与个人数据保留，程序文件及卸载器被清理。再用一个独立测试安装验证明确选择删除个人数据的情况。缺失或不匹配的安装清单必须拒绝卸载并在 UI 中明确显示错误原因；不得用实际用户目录试验。
+`cargo test -p gles-installer-core` 在隔离注册表与临时目录中自动验证：空目录校验不残留目录、拒绝路径穿越与 Windows 别名、覆盖安装不破坏无关文件、取消 `AddToPath` 清理旧 PATH、卸载保留无关文件与个人数据、无清单或清单不匹配时拒绝卸载。不得使用真实用户目录做破坏性试验。

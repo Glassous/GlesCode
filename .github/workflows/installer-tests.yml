@@ -1,33 +1,18 @@
-name: Windows GUI and installer tests
+name: Rust Workspace Tests
 
 on:
+  push:
   pull_request:
-    paths:
-      - 'apps/gui/**'
-      - 'build.ps1'
-      - '.github/workflows/installer-tests.yml'
-
-permissions:
-  contents: read
 
 jobs:
-  installer:
+  windows-tests:
     runs-on: windows-latest
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: apps/gui/go.mod
-          cache-dependency-path: apps/gui/go.sum
-      - name: Vet Go packages
-        run: go -C apps/gui vet ./...
-      - name: Run Go tests in disposable directories
-        run: go -C apps/gui test ./... -count=1 -timeout 3m
-      - name: Build GUI, installer and tooling entry points
-        run: |
-          go -C apps/gui build .
-          go -C apps/gui build ./installer/setup
-          go -C apps/gui build ./installer/uninstall
-          go -C apps/gui build ./installer/pack
-          go -C apps/gui build ./tools/syso
+          components: clippy, rustfmt
+      - name: Check formatting and lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace

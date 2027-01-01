@@ -1,73 +1,71 @@
-param([switch]$Installer)
+﻿param([switch]$Installer)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
-$version = '1.143.17232'
-$appVersion = '0.1.0'
-$hash = '391348e8fcecce9a6a14907d9663d5d0a67726abb2a001a71aaabe2616613489'
-$archive = '.cache/web.gz'
-$rootDir = $PSScriptRoot
-$runtimeDir = Join-Path $rootDir 'dist\runtime'
-New-Item -ItemType Directory -Force .cache, dist | Out-Null
-if (!(Test-Path $archive) -or (Get-FileHash $archive).Hash -ne $hash) {
-    Invoke-WebRequest "https://github.com/VSCodium/vscodium/releases/download/$version/vscodium-reh-web-win32-x64-$version.tar.gz" -OutFile $archive
-}
-if ((Get-FileHash $archive).Hash -ne $hash) { throw 'VSCodium checksum mismatch' }
-if (Test-Path $runtimeDir) {
-    try {
-        Remove-Item $runtimeDir -Recurse -Force
-    } catch {
-        throw "Failed to clean dist\runtime. Close GlesCode first. ($($_.Exception.Message))"
-    }
-}
-New-Item -ItemType Directory -Force $runtimeDir | Out-Null
-tar.exe -xf $archive -C $runtimeDir
-if ($LASTEXITCODE) { throw 'Extraction failed. Close GlesCode first.' }
-& .\dist\runtime\node.exe apps/gui/workbench/adapt.mjs
-if ($LASTEXITCODE) { throw 'Code OSS adaptation failed' }
 
-$iconFile = Join-Path $rootDir 'apps\gui\icon.ico'
-$sysoTargets = @(
-    (Join-Path $rootDir 'apps\gui\rsrc_windows_amd64.syso')
-)
-if ($Installer) {
-    $sysoTargets += @(
-        (Join-Path $rootDir 'apps\gui\installer\uninstall\rsrc_windows_amd64.syso'),
-        (Join-Path $rootDir 'apps\gui\installer\setup\rsrc_windows_amd64.syso')
-    )
+$appVersion = '0.2.0'
+$rootDir = $PSScriptRoot
+$distDir = Join-Path $rootDir 'dist'
+$releaseDir = Join-Path $rootDir 'release'
+$payloadZip = Join-Path $rootDir 'apps\gui\payload.zip'
+
+New-Item -ItemType Directory -Force $distDir | Out-Null
+
+# 清理历史上遗留的 Code OSS / Node.js 运行时目录
+$legacyRuntime = Join-Path $distDir 'runtime'
+if (Test-Path $legacyRuntime) {
+    Remove-Item $legacyRuntime -Recurse -Force
 }
-$payloadZip = Join-Path $rootDir 'apps\gui\installer\setup\payload.zip'
-try {
-    foreach ($syso in $sysoTargets) {
-        go -C apps/gui run ./tools/syso -ico $iconFile -out $syso
-        if ($LASTEXITCODE) { throw "Icon resource generation failed: $syso" }
-    }
-    go -C apps/gui build -trimpath -ldflags "-s -w -H windowsgui -X main.appVersion=$appVersion" -o ../../dist/GlesCode.exe .
-    if ($LASTEXITCODE) { throw 'Go build failed' }
-    if ($Installer) {
-        go -C apps/gui build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$appVersion" -o ../../dist/Uninstall.exe ./installer/uninstall
-        if ($LASTEXITCODE) { throw 'Uninstaller build failed' }
-        $releaseDir = Join-Path $rootDir 'release'
+
+Write-Host 'Building GlesCode (pure Rust + GPUI)...'
+cargo build --release -p glescode-gui --bin GlesCode
+if ($LASTEXITCODE) { throw 'Cargo build GlesCode failed' }
+
+Copy-Item (Join-Path $rootDir 'target\release\GlesCode.exe') (Join-Path $distDir 'GlesCode.exe') -Force
+Write-Host "Built: $(Join-Path $distDir 'GlesCode.exe')"
+
+if ($Installer) {
+    try {
+        Write-Host 'Building Uninstall.exe (pure Rust + GPUI)...'
+        cargo build --release -p glescode-gui --bin Uninstall
+        if ($LASTEXITCODE) { throw 'Cargo build Uninstall failed' }
+        Copy-Item (Join-Path $rootDir 'target\release\Uninstall.exe') (Join-Path $distDir 'Uninstall.exe') -Force
+
+        $stageDir = Join-Path $rootDir '.cache\installer-stage'
+        if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+        New-Item -ItemType Directory -Force $stageDir | Out-Null
+        Copy-Item (Join-Path $distDir 'GlesCode.exe') (Join-Path $stageDir 'GlesCode.exe') -Force
+        Copy-Item (Join-Path $distDir 'Uninstall.exe') (Join-Path $stageDir 'Uninstall.exe') -Force
+        Copy-Item (Join-Path $rootDir 'LICENSE') (Join-Path $stageDir 'LICENSE') -Force
+        Copy-Item (Join-Path $rootDir 'notices') (Join-Path $stageDir 'notices') -Recurse -Force
+
+        if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stageDir,
+            $payloadZip,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+        )
+        Remove-Item $stageDir -Recurse -Force
+
+        Write-Host 'Building GlesCodeSetup (pure Rust + GPUI)...'
+        cargo build --release -p glescode-gui --bin GlesCodeSetup --features installer-payload
+        if ($LASTEXITCODE) { throw 'Cargo build GlesCodeSetup failed' }
+
         New-Item -ItemType Directory -Force $releaseDir | Out-Null
-        go -C apps/gui run ./installer/pack `
-            -app (Join-Path $rootDir 'dist\GlesCode.exe') `
-            -uninstaller (Join-Path $rootDir 'dist\Uninstall.exe') `
-            -runtime $runtimeDir `
-            -license (Join-Path $rootDir 'LICENSE') `
-            -notices (Join-Path $rootDir 'notices') `
-            -out $payloadZip
-        if ($LASTEXITCODE) { throw 'Payload pack failed' }
         $setupName = "GlesCode-$appVersion-win-x64-setup.exe"
         $setupOut = Join-Path $releaseDir $setupName
-        go -C apps/gui build -tags installer -trimpath -ldflags "-s -w -H windowsgui -X main.version=$appVersion" -o $setupOut ./installer/setup
-        if ($LASTEXITCODE) { throw 'Setup build failed' }
+        Copy-Item (Join-Path $rootDir 'target\release\GlesCodeSetup.exe') $setupOut -Force
+
         $setupHash = (Get-FileHash $setupOut -Algorithm SHA256).Hash
-        [System.IO.File]::WriteAllText((Join-Path $releaseDir 'SHA256.txt'), "$setupHash  $setupName`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText(
+            (Join-Path $releaseDir 'SHA256.txt'),
+            "$setupHash  $setupName`r`n",
+            (New-Object System.Text.UTF8Encoding($false))
+        )
         Write-Host "Setup package generated: $setupOut"
         Write-Host "SHA256: $setupHash"
-    }
-} finally {
-    Remove-Item $payloadZip -Force -ErrorAction SilentlyContinue
-    foreach ($syso in $sysoTargets) {
-        Remove-Item $syso -Force -ErrorAction SilentlyContinue
+    } finally {
+        Remove-Item $payloadZip -Force -ErrorAction SilentlyContinue
     }
 }
