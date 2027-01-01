@@ -41,6 +41,7 @@ type uninstallService struct {
 	win        *mygo.Window
 	dir        string
 	running    bool
+	completed  bool
 	deleteData bool
 }
 
@@ -56,16 +57,14 @@ func (s *uninstallService) GetInfo() Info {
 
 func (s *uninstallService) StartUninstall(deleteData bool) error {
 	s.mu.Lock()
-	if s.running {
+	if s.running || s.completed {
 		s.mu.Unlock()
 		return errors.New("正在卸载中，请稍候")
 	}
 	sys := installer.DefaultSystem()
-	_, dir := sys.ExistingInstall()
-	if dir == "" {
-		dir = s.dir
-	}
+	dir := s.dir
 	s.running = true
+	s.completed = false
 	s.deleteData = deleteData
 	s.dir = dir
 	s.mu.Unlock()
@@ -85,7 +84,10 @@ func (s *uninstallService) StartUninstall(deleteData bool) error {
 			}
 		})
 		s.mu.Lock()
-		s.dir = outDir
+		if err == nil {
+			s.dir = outDir
+			s.completed = true
+		}
 		w := s.win
 		s.mu.Unlock()
 		if w == nil {
@@ -107,14 +109,14 @@ func (s *uninstallService) CloseOnly() {
 func (s *uninstallService) FinishUninstall() {
 	s.mu.Lock()
 	dir := s.dir
-	extra := []string{}
-	if s.deleteData {
-		sys := installer.DefaultSystem()
-		extra = append(extra, filepath.Join(sys.LocalAppData, "GlesCode"))
-	}
+	completed := s.completed
+	deleteData := s.deleteData
 	s.mu.Unlock()
+	if !completed {
+		return
+	}
 	if dir != "" {
-		installer.ScheduleSelfDelete(dir, extra...)
+		installer.ScheduleSelfDelete(dir, deleteData)
 	}
 	mygo.App.Quit()
 }
@@ -129,23 +131,22 @@ func main() {
 			deleteData = true
 		}
 	}
-	exe, _ := os.Executable()
+	exe, exeErr := os.Executable()
+	if exeErr != nil || !strings.EqualFold(filepath.Base(exe), "Uninstall.exe") {
+		fmt.Fprintln(os.Stderr, "无法确认卸载器文件位置")
+		os.Exit(1)
+	}
 	fallbackDir := ""
 	if exe != "" {
 		fallbackDir = filepath.Dir(exe)
 	}
 	if silent {
-		if _, err := installer.Uninstall(context.Background(), installer.DefaultSystem(), fallbackDir, installer.UninstallOptions{DeleteUserData: deleteData}, nil); err != nil {
+		dir, err := installer.Uninstall(context.Background(), installer.DefaultSystem(), fallbackDir, installer.UninstallOptions{DeleteUserData: deleteData}, nil)
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		extra := []string{}
-		if deleteData {
-			extra = append(extra, filepath.Join(installer.DefaultSystem().LocalAppData, "GlesCode"))
-		}
-		if fallbackDir != "" {
-			installer.ScheduleSelfDelete(fallbackDir, extra...)
-		}
+		installer.ScheduleSelfDelete(dir, deleteData)
 		os.Exit(0)
 	}
 

@@ -186,6 +186,14 @@ func TestRegistryIntegrationAndCleanup(t *testing.T) {
 	ow.Close()
 }
 
+func TestUnsafeWindowsPathAliasesRejected(t *testing.T) {
+	for _, name := range []string{"runtime/../LICENSE", "runtime/other.txt.", "runtime/other.txt ", "runtime//other.txt", "."} {
+		if _, err := safeZipRel(name); err == nil {
+			t.Errorf("unsafe path accepted: %q", name)
+		}
+	}
+}
+
 func TestZipSlipRejected(t *testing.T) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
@@ -195,7 +203,7 @@ func TestZipSlipRejected(t *testing.T) {
 	}
 	_ = zw.Close()
 	dest := t.TempDir()
-	_, _, _, err := extractZip(context.Background(), buf.Bytes(), dest, nil)
+	_, err := new(payloadChanges).extractZip(context.Background(), buf.Bytes(), dest, nil)
 	if err == nil {
 		t.Fatal("expected zip slip to be rejected")
 	}
@@ -290,21 +298,201 @@ func TestValidateInstallDir(t *testing.T) {
 	}
 }
 
-func TestScheduleSelfDelete(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "SelfDel")
-	if err := os.MkdirAll(dir, 0755); err != nil {
+func writeSentinel(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "dummy.txt"), []byte("x"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ScheduleSelfDelete(dir)
+}
+
+func assertSentinel(t *testing.T, path string) {
+	t.Helper()
+	if b, err := os.ReadFile(path); err != nil || string(b) != "keep" {
+		t.Fatalf("unowned file damaged: %s: %q %v", path, b, err)
+	}
+}
+
+func TestRejectNonemptyInstallRoot(t *testing.T) {
+	s := testSystem(t)
+	dir := filepath.Join(t.TempDir(), "shared")
+	keep := filepath.Join(dir, "unrelated.txt")
+	writeSentinel(t, keep)
+	if _, err := Install(context.Background(), s, Options{Dir: dir}, "0.1.0", makeTestPayload(t), false, nil); err == nil {
+		t.Fatal("nonempty new directory accepted")
+	}
+	assertSentinel(t, keep)
+	if _, err := os.Stat(filepath.Join(dir, "GlesCode.exe")); !os.IsNotExist(err) {
+		t.Fatal("install started before directory validation")
+	}
+}
+
+func TestUpgradeAndUninstallPreserveUnownedFiles(t *testing.T) {
+	s := testSystem(t)
+	dir := filepath.Join(t.TempDir(), "GlesCode")
+	if _, err := Install(context.Background(), s, Options{Dir: dir}, "0.1.0", makeTestPayload(t), false, nil); err != nil {
+		t.Fatal(err)
+	}
+	keeps := []string{filepath.Join(dir, "notes.txt"), filepath.Join(dir, "runtime", "user.txt"), filepath.Join(dir, "notices", "local.txt"), filepath.Join(s.userDataDir(), "settings.json")}
+	for _, path := range keeps {
+		writeSentinel(t, path)
+	}
+	if _, err := Install(context.Background(), s, Options{Dir: dir}, "0.1.1", makeTestPayload(t), false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Uninstall(context.Background(), s, dir, UninstallOptions{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range keeps {
+		assertSentinel(t, path)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "runtime", "node.exe")); !os.IsNotExist(err) {
+		t.Fatal("owned runtime file not cleaned")
+	}
+	ScheduleSelfDelete(dir, false)
+	waitSelfDelete(t, filepath.Join(dir, "Uninstall.exe"))
+	for _, path := range keeps {
+		assertSentinel(t, path)
+	}
+}
+
+func TestUninstallRequiresMatchingManifest(t *testing.T) {
+	s := testSystem(t)
+	dir := filepath.Join(t.TempDir(), "GlesCode")
+	keep := filepath.Join(dir, "runtime", "user.txt")
+	writeSentinel(t, keep)
+	if _, err := Uninstall(context.Background(), s, dir, UninstallOptions{}, nil); err == nil {
+		t.Fatal("uninstall without manifest accepted")
+	}
+	assertSentinel(t, keep)
+	if err := s.saveManifest(&Manifest{InstallDir: dir, Files: []string{"Uninstall.exe", "../other.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(filepath.Dir(dir), "other.txt")
+	writeSentinel(t, outside)
+	if _, err := Uninstall(context.Background(), s, filepath.Join(t.TempDir(), "other"), UninstallOptions{}, nil); err == nil {
+		t.Fatal("mismatched path accepted")
+	}
+	if _, err := Uninstall(context.Background(), s, dir, UninstallOptions{}, nil); err == nil {
+		t.Fatal("traversal manifest accepted")
+	}
+	assertSentinel(t, outside)
+	assertSentinel(t, keep)
+}
+
+func waitSelfDelete(t *testing.T, path string) {
+	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(dir); os.IsNotExist(err) {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
 			return
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	t.Fatal("directory was not self-deleted")
+	t.Fatalf("path not removed: %s", path)
+}
+
+func TestScheduleSelfDelete(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "SelfDel")
+	writeSentinel(t, filepath.Join(dir, "Uninstall.exe"))
+	ScheduleSelfDelete(dir, false)
+	waitSelfDelete(t, dir)
+}
+
+func TestUpgradeRejectsUnownedFileCollision(t *testing.T) {
+	s := testSystem(t)
+	dir := filepath.Join(t.TempDir(), "GlesCode")
+	if _, err := Install(context.Background(), s, Options{Dir: dir}, "0.1.0", makeTestPayload(t), false, nil); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(dir, "runtime", "new.txt")
+	writeSentinel(t, keep)
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, _ := zw.Create("runtime/new.txt")
+	_, _ = w.Write([]byte("replacement"))
+	_ = zw.Close()
+	if _, err := Install(context.Background(), s, Options{Dir: dir}, "0.1.1", buf.Bytes(), false, nil); err == nil {
+		t.Fatal("upgrade overwrote unowned file")
+	}
+	assertSentinel(t, keep)
+}
+
+func TestUpgradePreservesExternalHardLink(t *testing.T) {
+	s := testSystem(t)
+	root := t.TempDir()
+	dir := filepath.Join(root, "App")
+	install := func() {
+		t.Helper()
+		if _, err := Install(context.Background(), s, Options{Dir: dir}, "1", makeTestPayload(t), false, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	install()
+	outside := filepath.Join(root, "notes.txt")
+	writeSentinel(t, outside)
+	target := filepath.Join(dir, "GlesCode.exe")
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(outside, target); err != nil {
+		t.Fatal(err)
+	}
+	install()
+	assertSentinel(t, outside)
+	if b, err := os.ReadFile(target); err != nil || string(b) != "exe" {
+		t.Fatalf("replacement: %q %v", b, err)
+	}
+}
+
+func TestManifestFailureAllowsRetry(t *testing.T) {
+	s := testSystem(t)
+	dir := filepath.Join(t.TempDir(), "App")
+	opts := Options{Dir: dir, AddToPath: true, DesktopShortcut: true}
+	install := func(version string) error {
+		_, err := Install(context.Background(), s, opts, version, makeTestPayload(t), false, nil)
+		return err
+	}
+	// 清单目标被目录占用，解压成功后无法提交清单。
+	if err := os.MkdirAll(s.manifestPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := install("1"); err == nil || !strings.Contains(err.Error(), "保存安装清单失败") {
+		t.Fatalf("expected manifest error: %v", err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("install residue: %v %v", files, err)
+	}
+	if _, ok := s.installedLocation(); ok || s.RemainingShortcutsForTest() {
+		t.Fatal("unexpected system integration")
+	}
+	if err := os.Remove(s.manifestPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := install("1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 覆盖安装时清单只读，原文件和旧清单都必须保留。
+	target := filepath.Join(dir, "GlesCode.exe")
+	writeSentinel(t, target)
+	if err := os.Chmod(s.manifestPath(), 0400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(s.manifestPath(), 0600) })
+	if err := install("2"); err == nil || !strings.Contains(err.Error(), "保存安装清单失败") {
+		t.Fatalf("expected upgrade error: %v", err)
+	}
+	assertSentinel(t, target)
+	if m, err := s.loadManifest(); err != nil || m.Version != "1" {
+		t.Fatalf("old manifest: %v %v", m, err)
+	}
+	if err := os.Chmod(s.manifestPath(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Uninstall(context.Background(), s, dir, UninstallOptions{}, nil); err != nil {
+		t.Fatal(err)
+	}
 }

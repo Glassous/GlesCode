@@ -1,0 +1,29 @@
+name: Windows installer tests
+
+on:
+  pull_request:
+    paths:
+      - 'apps/gui/installer/**'
+      - 'apps/gui/go.mod'
+      - 'apps/gui/go.sum'
+      - '.github/workflows/installer-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/gui/go.mod
+          cache-dependency-path: apps/gui/go.sum
+      - name: Test installer in disposable directories
+        run: go -C apps/gui test ./installer -count=1 -timeout 3m
+      - name: Build setup and uninstall entry points
+        run: |
+          go -C apps/gui build ./installer/setup
+          go -C apps/gui build ./installer/uninstall

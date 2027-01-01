@@ -3,8 +3,10 @@ package installer
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"unicode/utf16"
 
@@ -31,15 +33,18 @@ func (s *System) saveManifest(m *Manifest) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.manifestPath() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
+	f, err := os.CreateTemp(s.userDataDir(), ".install-*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, s.manifestPath()); err != nil {
-		_ = os.Remove(s.manifestPath())
-		err = os.Rename(tmp, s.manifestPath())
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	_, writeErr := f.Write(b)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
 	}
-	return err
+	// 替换失败时保留原清单。
+	return os.Rename(tmp, s.manifestPath())
 }
 
 func runDetachedPowerShell(script string) {
@@ -74,12 +79,27 @@ func (s *System) ExistingInstall() (*Manifest, string) {
 	return m, ""
 }
 
-// ScheduleSelfDelete 启动分离进程，待卸载器退出后删除安装目录（含 Uninstall.exe）。
-func ScheduleSelfDelete(dir string, extraPaths ...string) {
-	ps := `$items = @(` + psQuote(dir)
-	for _, p := range extraPaths {
-		ps += `, ` + psQuote(p)
+// ScheduleSelfDelete 等待卸载器退出，仅移除卸载器本体和已空的安装根目录。
+// 不使用递归删除：用户添加的文件和目录必须保留。
+func ScheduleSelfDelete(dir string, deleteUserData bool) {
+	if !filepath.IsAbs(dir) || filepath.Dir(dir) == dir || checkNoReparse(dir) != nil {
+		return
 	}
-	ps += `); foreach ($item in $items) { for ($i = 0; $i -lt 15; $i++) { Start-Sleep -Milliseconds 600; try { Remove-Item -LiteralPath $item -Recurse -Force -ErrorAction Stop } catch { continue }; if (-not (Test-Path -LiteralPath $item)) { break } } }`
+	exe := filepath.Join(dir, "Uninstall.exe")
+	if err := checkNoReparse(exe); err != nil {
+		return
+	}
+	ps := `$exe = ` + psQuote(exe) + `; $dir = ` + psQuote(dir) + `; ` +
+		`for ($i = 0; $i -lt 15; $i++) { Start-Sleep -Milliseconds 600; ` +
+		`try { [System.IO.File]::Delete($exe); break } catch { continue } }; ` +
+		`try { [System.IO.Directory]::Delete($dir, $false) } catch { }`
+	// 个人数据仅在用户显式勾选时重试清理（GUI 退出前可能仍被占用）。
+	if deleteUserData {
+		sys := DefaultSystem()
+		data := sys.userDataDir()
+		if sys.LocalAppData != "" && filepath.IsAbs(data) && !pathInside(dir, data) && !pathInside(data, dir) && checkNoReparse(data) == nil {
+			ps += `; $data = ` + psQuote(data) + `; for ($i = 0; $i -lt 15; $i++) { Start-Sleep -Milliseconds 600; try { if ([System.IO.Directory]::Exists($data)) { [System.IO.Directory]::Delete($data, $true) }; break } catch { continue } }`
+		}
+	}
 	runDetachedPowerShell(ps)
 }
