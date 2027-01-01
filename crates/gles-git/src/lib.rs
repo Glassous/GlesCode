@@ -83,6 +83,7 @@ pub struct RepoStatus {
     pub branches: Vec<BranchEntry>,
     pub stashes: Vec<StashEntry>,
     pub commits: Vec<CommitEntry>,
+    pub more_commits: bool,
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
@@ -164,21 +165,20 @@ pub fn read_status(workspace: &Path) -> RepoStatus {
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
 
-    if let Ok(raw) = run_git(&root, &["status", "--porcelain=v1", "-uall"]) {
-        for line in raw.lines() {
+    if let Ok(raw) = run_git(&root, &["status", "--porcelain=v1", "-z", "-uall"]) {
+        let mut entries = raw.split_terminator('\0');
+        while let Some(line) = entries.next() {
             if line.len() < 4 {
                 continue;
             }
             let bytes = line.as_bytes();
             let x = bytes[0] as char;
             let y = bytes[1] as char;
-            let path_part = line[3..].trim();
-            let rel_path = path_part
-                .split(" -> ")
-                .last()
-                .unwrap_or(path_part)
-                .trim_matches('"')
-                .to_string();
+            // -z 返回原始 UTF-8 路径，重命名的目标在前，原路径单独占下一项。
+            let rel_path = line[3..].to_string();
+            if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+                entries.next();
+            }
 
             if x == '?' && y == '?' {
                 unstaged.push(FileChange {
@@ -215,7 +215,7 @@ pub fn read_status(workspace: &Path) -> RepoStatus {
 
     let branches = list_branches(&root).unwrap_or_default();
     let stashes = list_stashes(&root).unwrap_or_default();
-    let commits = read_commit_history(&root, 40).unwrap_or_default();
+    let (commits, more_commits) = history_page(&root, "HEAD", 0).unwrap_or_default();
 
     RepoStatus {
         repo_root: Some(root),
@@ -230,6 +230,7 @@ pub fn read_status(workspace: &Path) -> RepoStatus {
         branches,
         stashes,
         commits,
+        more_commits,
     }
 }
 
@@ -417,13 +418,35 @@ pub fn stash_drop(repo_root: &Path, index: usize) -> Result<()> {
 }
 
 pub fn read_commit_history(repo_root: &Path, limit: usize) -> Result<Vec<CommitEntry>> {
+    history_range(repo_root, "HEAD", 0, limit)
+}
+
+pub fn history_page(root: &Path, tip: &str, skip: usize) -> Result<(Vec<CommitEntry>, bool)> {
+    const PAGE: usize = 80;
+    let mut commits = history_range(root, tip, skip, PAGE + 1)?;
+    let more = commits.len() > PAGE;
+    commits.truncate(PAGE);
+    Ok((commits, more))
+}
+
+fn history_range(
+    repo_root: &Path,
+    tip: &str,
+    skip: usize,
+    limit: usize,
+) -> Result<Vec<CommitEntry>> {
     let limit_arg = format!("-n{limit}");
     let out = run_git(
         repo_root,
         &[
             "log",
             &limit_arg,
+            "--topo-order",
+            &format!("--skip={skip}"),
             "--format=%H%x1f%h%x1f%P%x1f%D%x1f%s%x1f%an%x1f%ar",
+            "--end-of-options",
+            tip,
+            "--",
         ],
     )?;
     let mut list = Vec::new();
@@ -529,6 +552,38 @@ mod tests {
         run_git(repo, &["config", "user.email", "test@example.invalid"]).unwrap();
         run_git(repo, &["config", "commit.gpgsign", "false"]).unwrap();
         tmp
+    }
+
+    #[test]
+    fn status_preserves_unicode_paths_in_both_groups() {
+        let tmp = setup_temp_repo();
+        let root = tmp.path();
+        let path = "源文件/示例 文档.rs";
+        fs::create_dir(root.join("源文件")).unwrap();
+        fs::write(root.join(path), "first").unwrap();
+        stage_all(root).unwrap();
+        fs::write(root.join(path), "second").unwrap();
+        let status = read_status(root);
+        assert_eq!(status.staged[0].rel_path, path);
+        assert_eq!(status.unstaged[0].rel_path, path);
+    }
+
+    #[test]
+    fn pages_remain_stable_when_head_advances() {
+        let tmp = setup_temp_repo();
+        let repo = tmp.path();
+        for n in 0..83 {
+            run_git(repo, &["commit", "--allow-empty", "-m", &n.to_string()]).unwrap();
+        }
+        let first = read_status(repo);
+        assert!(first.more_commits);
+        assert_eq!(first.commits[40].summary, "42");
+        run_git(repo, &["commit", "--allow-empty", "-m", "new"]).unwrap();
+        let (rest, more) = history_page(repo, &first.commits[0].hash, first.commits.len()).unwrap();
+        assert!(!more);
+        assert_eq!(rest.len(), 3);
+        assert_eq!(first.commits.last().unwrap().parents[0], rest[0].hash);
+        assert_eq!(rest.last().unwrap().summary, "0");
     }
 
     #[test]

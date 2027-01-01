@@ -124,7 +124,7 @@ pub fn detect_language(path: &Path) -> LanguageInfo {
             display_name: "Java",
             line_comment: Some("//"),
         },
-        "sh" | "bash" | "zsh" | "ps1" => LanguageInfo {
+        "sh" | "bash" | "zsh" => LanguageInfo {
             id: "bash",
             display_name: "Shell",
             line_comment: Some("#"),
@@ -144,6 +144,43 @@ pub fn detect_language(path: &Path) -> LanguageInfo {
             display_name: "Diff",
             line_comment: None,
         },
-        _ => LanguageInfo::plain_text(),
+        "cmake" => LanguageInfo {
+            id: "cmake",
+            display_name: "CMake",
+            line_comment: Some("#"),
+        },
+        "mk" => LanguageInfo {
+            id: "make",
+            display_name: "Makefile",
+            line_comment: Some("#"),
+        },
+        "ps1" | "psm1" | "psd1" => basic("PowerShell", "#"),
+        "rb" | "rake" => basic("Ruby", "#"),
+        "kt" | "kts" => basic("Kotlin", "//"),
+        "swift" => basic("Swift", "//"),
+        "php" => basic("PHP", "//"),
+        "dart" => basic("Dart", "//"),
+        "r" | "jl" | "pl" | "pm" | "ex" | "exs" | "nim" | "cr" | "coffee" | "tf" | "env"
+        | "conf" | "properties" => basic("代码", "#"),
+        "hs" | "elm" | "ada" | "adb" => basic("代码", "--"),
+        "clj" | "lisp" | "scm" | "asm" | "ini" => basic("代码", ";"),
+        "txt" | "log" | "csv" | "tsv" | "rst" => LanguageInfo::plain_text(),
+        "" if !matches!(
+            path.file_name().and_then(|p| p.to_str()),
+            Some("Dockerfile" | "Containerfile" | "Gemfile" | "Rakefile" | ".env")
+        ) =>
+        {
+            LanguageInfo::plain_text()
+        }
+        "" => basic("脚本", "#"),
+        _ => basic("代码", "//"),
+    }
+}
+
+fn basic(display_name: &'static str, comment: &'static str) -> LanguageInfo {
+    LanguageInfo {
+        id: "basic",
+        display_name,
+        line_comment: Some(comment),
     }
 }

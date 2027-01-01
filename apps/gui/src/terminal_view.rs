@@ -6,8 +6,8 @@ use gles_core::theme::GlesPalette;
 use gles_terminal::{ShellProfile, TerminalRgb, TerminalSession};
 use gpui::prelude::*;
 use gpui::{
-    App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollDelta, ScrollEvent, Window,
-    canvas, div, px, rgb,
+    App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollDelta, ScrollEvent, Window, canvas,
+    div, px, rgb,
 };
 
 use crate::icons::{GlesIcon, gles_icon};
@@ -32,7 +32,6 @@ pub struct TerminalView {
 impl TerminalView {
     pub fn new(
         id: usize,
-        title: String,
         profile: ShellProfile,
         cwd: PathBuf,
         palette: GlesPalette,
@@ -62,7 +61,7 @@ impl TerminalView {
 
         Self {
             id,
-            title,
+            title: profile.label.clone(),
             profile,
             session,
             error,
@@ -98,6 +97,25 @@ impl TerminalView {
         if let Some(old) = self.session.take() {
             old.kill();
         }
+    }
+
+    /// 只识别默认 PowerShell/CMD 的本地提示符，无法识别时保留启动目录。
+    pub(crate) fn working_directory(&self) -> PathBuf {
+        let Some(session) = &self.session else {
+            return self.cwd.clone();
+        };
+        let snapshot = session.snapshot(self.palette.is_dark);
+        if snapshot.display_offset == 0
+            && let Some(row) = snapshot.lines.get(snapshot.cursor_row)
+        {
+            let prompt: String = row.spans.iter().map(|s| s.text.as_str()).collect();
+            if let Some(path) = prompt_directory(&prompt, &self.profile.id)
+                && path.is_dir()
+            {
+                return path;
+            }
+        }
+        self.cwd.clone()
     }
 
     pub fn restart(&mut self, new_cwd: &Path) {
@@ -146,12 +164,7 @@ impl TerminalView {
         }
     }
 
-    fn on_scroll_wheel(
-        &mut self,
-        ev: &ScrollEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll_wheel(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else {
             return;
         };
@@ -375,4 +388,34 @@ impl Render for TerminalView {
             })
             .into_any_element()
     }
+}
+
+fn prompt_directory(prompt: &str, shell: &str) -> Option<PathBuf> {
+    let prefix = match shell {
+        "powershell" | "pwsh" => prompt.strip_prefix("PS ")?,
+        "cmd" => prompt,
+        _ => return None,
+    };
+    let (path, _) = prefix.split_once('>')?;
+    let path = PathBuf::from(path);
+    (path.is_absolute()
+        && !path.starts_with(r"\\")
+        && !path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir))
+    .then_some(path)
+}
+
+#[cfg(windows)]
+#[test]
+fn local_shell_prompts() {
+    assert_eq!(
+        prompt_directory(r"PS D:\代码 1\src> echo", "powershell"),
+        Some(PathBuf::from(r"D:\代码 1\src"))
+    );
+    assert_eq!(
+        prompt_directory(r"C:\project>", "cmd"),
+        Some(PathBuf::from(r"C:\project"))
+    );
+    assert_eq!(prompt_directory("hello>", "cmd"), None);
 }

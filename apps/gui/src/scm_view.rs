@@ -2,7 +2,7 @@ use std::path::Path;
 
 use gles_git::{ChangeKind, FileChange};
 use gpui::prelude::*;
-use gpui::{Context, div, px};
+use gpui::{AnimationExt, Context, div, px};
 use gpui_component::input::Input;
 
 use crate::icons::{GlesIcon, gles_icon};
@@ -96,42 +96,86 @@ impl GlesWorkbench {
         let stash_count = self.git_status.stashes.len();
         let commit_count = self.git_status.commits.len();
 
-        let mut conflicted_rows = Vec::with_capacity(conflicted_count);
-        for (i, c) in self.git_status.conflicted.iter().enumerate() {
-            conflicted_rows.push(render_change_row(
-                ("scm-conf", i),
-                c,
-                &repo_root,
-                p,
-                false,
-                false,
-                cx,
-            ));
-        }
-        let mut staged_rows = Vec::with_capacity(staged_count);
-        for (i, c) in self.git_status.staged.iter().enumerate() {
-            staged_rows.push(render_change_row(
-                ("scm-staged", i),
-                c,
-                &repo_root,
-                p,
-                true,
-                false,
-                cx,
-            ));
-        }
-        let mut unstaged_rows = Vec::with_capacity(unstaged_count);
-        for (i, c) in self.git_status.unstaged.iter().enumerate() {
-            unstaged_rows.push(render_change_row(
-                ("scm-unstaged", i),
-                c,
-                &repo_root,
-                p,
-                false,
-                true,
-                cx,
-            ));
-        }
+        let mut tree = |group: &'static str, changes: &[FileChange]| {
+            let mut rows = Vec::new();
+            let mut paths = std::collections::BTreeSet::new();
+            let mut files: Vec<_> = changes.iter().enumerate().collect();
+            files.sort_by(|(_, a), (_, b)| a.rel_path.split('/').cmp(b.rel_path.split('/')));
+            'files: for (i, c) in files {
+                let mut parent = String::new();
+                for (depth, part) in c
+                    .rel_path
+                    .split('/')
+                    .take(c.rel_path.matches('/').count())
+                    .enumerate()
+                {
+                    if !parent.is_empty() {
+                        parent.push('/');
+                    }
+                    parent.push_str(part);
+                    let key = (group, parent.clone());
+                    let closed = self.collapsed_git.contains(&key);
+                    if paths.insert(parent.clone()) {
+                        rows.push(
+                            div()
+                                .id(gpui::SharedString::from(format!("{group}/{parent}")))
+                                .pl(px(8. + depth as f32 * 13.))
+                                .py_1()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(hover_bg))
+                                .child(gles_icon(
+                                    if closed {
+                                        GlesIcon::ChevronRight
+                                    } else {
+                                        GlesIcon::ChevronDown
+                                    },
+                                    12.,
+                                ))
+                                .child(gles_icon(
+                                    if closed {
+                                        GlesIcon::Folder
+                                    } else {
+                                        GlesIcon::FolderOpen
+                                    },
+                                    13.,
+                                ))
+                                .child(part.to_string())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.collapsed_git.remove(&key) {
+                                        this.collapsed_git.insert(key.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                    if closed {
+                        continue 'files;
+                    }
+                }
+                rows.push(
+                    render_change_row(
+                        (group, i),
+                        c,
+                        &repo_root,
+                        p,
+                        group == "scm-staged",
+                        group == "scm-unstaged",
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+            rows
+        };
+        let conflicted_rows = tree("scm-conf", &self.git_status.conflicted);
+        let staged_rows = tree("scm-staged", &self.git_status.staged);
+        let unstaged_rows = tree("scm-unstaged", &self.git_status.unstaged);
 
         let action_icon_btn =
             |id: &'static str, icon: GlesIcon, _tip: &'static str, active: bool| {
@@ -751,19 +795,21 @@ impl GlesWorkbench {
                                     ),
                             )
                             .when(self.show_commit_history, |list| {
+                                let mut lanes = Vec::new();
                                 list.children(self.git_status.commits.iter().enumerate().map(|(i, c)| {
                                     let is_expanded = self.expanded_commit_hash.as_deref() == Some(c.hash.as_str());
-                                    let dot_color = graph_colors[i % graph_colors.len()];
+                                    let graph = GraphRow::next(&mut lanes, &c.hash, &c.parents);
+                                    let width = graph.width();
+
                                     let hash = c.hash.clone();
                                     let hash_files = c.hash.clone();
                                     let refs = c.refs.clone();
-                                    div()
+                                    div().relative().flex_none()
                                         .flex()
                                         .flex_col()
                                         .child(
                                             div()
-                                                .id(("scm-commit-row", i))
-                                                .px_2p5()
+                                                .id(("scm-commit-row", i)).pr_2().pl(px(width))
                                                 .py_1()
                                                 .flex()
                                                 .items_start()
@@ -774,30 +820,6 @@ impl GlesWorkbench {
                                                 .on_click(cx.listener(move |this, _, _w, cx| {
                                                     this.toggle_commit_expand(&hash, cx);
                                                 }))
-                                                // 左侧 VS Code Graph 圆点与竖线
-                                                .child(
-                                                    div()
-                                                        .w(px(12.0))
-                                                        .pt_1()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .items_center()
-                                                        .child(
-                                                            div()
-                                                                .w(px(8.0))
-                                                                .h(px(8.0))
-                                                                .rounded_full()
-                                                                .bg(dot_color),
-                                                        )
-                                                        .when(i + 1 < commit_count, |col| {
-                                                            col.child(
-                                                                div()
-                                                                    .w(px(1.5))
-                                                                    .h(px(22.0))
-                                                                    .bg(to_hsla_alpha(p.line, 0.8)),
-                                                            )
-                                                        }),
-                                                )
                                                 // 右侧提交内容与 refs 徽章
                                                 .child(
                                                     div()
@@ -846,7 +868,7 @@ impl GlesWorkbench {
                                         .when(is_expanded, |col| {
                                             col.child(
                                                 div()
-                                                    .pl_6()
+                                                    .pl(px(width))
                                                     .pr_2()
                                                     .py_1()
                                                     .bg(bg)
@@ -890,8 +912,11 @@ impl GlesWorkbench {
                                                             )
                                                     })),
                                             )
-                                        })
-                                }))
+                                        }).child(graph.paint(graph_colors))
+                                })).when(self.git_status.more_commits,|d|d.child(
+                                    div().id("more-history").flex_none().p_2().text_xs().text_color(accent).cursor_pointer()
+                                    .child(if self.loading_history{"加载中…"}else{"加载更早的提交"})
+                                    .on_click(cx.listener(|this,_,_,cx|this.load_history(cx)))))
                             }),
                     ),
             )
@@ -900,6 +925,8 @@ impl GlesWorkbench {
                 d.child(
                     div()
                         .absolute()
+                        .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .top(px(34.0))
                         .left(px(8.0))
                         .right(px(8.0))
@@ -961,6 +988,7 @@ impl GlesWorkbench {
                                     let is_cur = b.is_current;
                                     div()
                                         .id(("scm-br-item", bi))
+                                        .flex_none()
                                         .px_2()
                                         .py_1()
                                         .rounded(px(4.0))
@@ -990,7 +1018,12 @@ impl GlesWorkbench {
                                             row.child(div().text_color(accent).child(gles_icon(GlesIcon::Check, 12.0)))
                                         })
                                 })),
-                        ),
+                        )
+                        .with_animation(
+                            "branch-enter",
+                            gpui::Animation::new(std::time::Duration::from_millis(130)),
+                            |d, t| d.top(px(28. + 6. * t)).opacity(t),
+                        )
                 )
             })
             .into_any_element()
@@ -1022,13 +1055,15 @@ fn render_change_row(
     let root_toggle = repo_root.to_path_buf();
     let root_discard = repo_root.to_path_buf();
 
-    let (file_name, dir_part) = split_rel_path(&change.rel_path);
+    let (file_name, _) = split_rel_path(&change.rel_path);
     let badge_color = change_color(palette, &change.kind);
     let row_idx = id.1;
 
     div()
         .id(id)
-        .px_2p5()
+        .flex_none()
+        .pr_2()
+        .pl(px(10. + 13. * change.rel_path.matches('/').count() as f32))
         .py_1()
         .cursor_pointer()
         .hover(|s| s.bg(hover_bg))
@@ -1048,17 +1083,12 @@ fn render_change_row(
                 .items_center()
                 .gap_1p5()
                 .overflow_hidden()
-                .child(div().text_color(muted).child(gles_icon(GlesIcon::File, 12.5)))
-                .child(div().text_color(text).child(file_name))
-                .when(!dir_part.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(muted)
-                            .overflow_hidden()
-                            .child(dir_part),
-                    )
-                }),
+                .child(
+                    div()
+                        .text_color(muted)
+                        .child(gles_icon(GlesIcon::File, 12.5)),
+                )
+                .child(div().text_color(text).child(file_name)),
         )
         .child(
             div()
@@ -1143,4 +1173,107 @@ fn render_change_row(
                         .child(change.kind.badge()),
                 ),
         )
+}
+
+#[derive(Default)]
+struct GraphRow {
+    lane: usize,
+    // 上方轨道到下方轨道，标记与本次提交相连的边。
+    edges: Vec<(usize, usize, bool)>,
+}
+impl GraphRow {
+    fn next(lanes: &mut Vec<String>, hash: &str, parents: &[String]) -> Self {
+        let lane = lanes.iter().position(|h| h == hash).unwrap_or(lanes.len());
+        let before = lanes.clone();
+        if lane < lanes.len() {
+            lanes.remove(lane);
+        }
+        for parent in parents.iter().rev() {
+            if !lanes.contains(parent) {
+                lanes.insert(lane, parent.clone());
+            }
+        }
+        let mut edges = Vec::new();
+        for (i, h) in before.iter().enumerate() {
+            if i != lane
+                && let Some(j) = lanes.iter().position(|n| n == h)
+            {
+                edges.push((i, j, false));
+            }
+        }
+        for parent in parents {
+            if let Some(j) = lanes.iter().position(|h| h == parent) {
+                edges.push((lane, j, true));
+            }
+        }
+        Self { lane, edges }
+    }
+    fn width(&self) -> f32 {
+        24. + self
+            .edges
+            .iter()
+            .map(|(i, j, _)| (*i).max(*j))
+            .fold(self.lane, usize::max) as f32
+            * 11.
+    }
+    fn paint(self, colors: [gpui::Hsla; 4]) -> impl IntoElement {
+        use gpui::{PathBuilder, canvas, point};
+        let width = self.width();
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(width))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let x = |i: usize| bounds.left() + px(11. + 11. * i as f32);
+                        let mid = bounds.top() + px(14.);
+                        for (i, j, from_node) in self.edges {
+                            let mut path = PathBuilder::stroke(px(1.6));
+                            path.move_to(point(x(i), if from_node { mid } else { bounds.top() }));
+                            path.line_to(point(x(i), mid));
+                            path.line_to(point(x(j), (mid + px(14.)).min(bounds.bottom())));
+                            path.line_to(point(x(j), bounds.bottom()));
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, colors[j % 4]);
+                            }
+                        }
+                        let mut line = PathBuilder::stroke(px(1.6));
+                        line.move_to(point(x(self.lane), bounds.top()));
+                        line.line_to(point(x(self.lane), mid));
+                        if let Ok(path) = line.build() {
+                            window.paint_path(path, colors[self.lane % 4]);
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(10.))
+                    .left(px(7. + 11. * self.lane as f32))
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(colors[self.lane % 4]),
+            )
+    }
+}
+
+#[test]
+fn graph_rejoins_shared_parent() {
+    let mut lanes = vec![];
+    GraphRow::next(&mut lanes, "merge", &["main".into(), "side".into()]);
+    assert_eq!(lanes, ["main", "side"]);
+    let side = GraphRow::next(&mut lanes, "side", &["base".into()]);
+    assert_eq!(side.lane, 1);
+    let main = GraphRow::next(&mut lanes, "main", &["base".into()]);
+    assert_eq!(lanes, ["base"]);
+    assert!(main.edges.contains(&(1, 0, false)));
+    assert!(main.edges.contains(&(0, 0, true)));
+    GraphRow::next(&mut lanes, "base", &[]);
+    assert!(lanes.is_empty());
 }

@@ -28,7 +28,7 @@ use crate::terminal_view::TerminalView;
 use crate::theme::{apply_palette_to_component_theme, to_hsla, to_hsla_alpha};
 use crate::win32_util::{is_system_dark_mode, is_window_maximized, toggle_window_maximize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SidebarTab {
     Explorer,
     Search,
@@ -128,7 +128,25 @@ struct TreeRow {
     expanded: bool,
 }
 
+mod sessions;
+mod syntax;
+struct Motion {
+    path: PathBuf,
+    start: std::time::Instant,
+    from: f32,
+    to: f32,
+}
+impl Motion {
+    fn progress(&self) -> f32 {
+        let t = (self.start.elapsed().as_secs_f32() / 0.17).min(1.);
+        self.to + (self.from - self.to) * (1. - t).powi(3)
+    }
+}
+
 pub struct GlesWorkbench {
+    workspace_menu: bool,
+    pending_exit: Option<sessions::Exit>,
+    motion: Option<Motion>,
     focus_handle: FocusHandle,
     data_dir: PathBuf,
     settings: AppSettings,
@@ -159,6 +177,8 @@ pub struct GlesWorkbench {
     search_hits: Vec<SearchHit>,
     search_status: Option<String>,
 
+    pub(crate) collapsed_git: BTreeSet<(&'static str, String)>,
+    pub(crate) loading_history: bool,
     pub(crate) git_status: RepoStatus,
     pub(crate) commit_input: Entity<InputState>,
     pub(crate) show_commit_history: bool,
@@ -243,22 +263,32 @@ impl GlesWorkbench {
         })
         .detach();
 
-        cx.subscribe_in(&commit_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.run_git_commit(window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &commit_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.run_git_commit(window, cx);
+                }
+            },
+        )
         .detach();
 
-        cx.subscribe_in(&ext_search_input, window, |this, _, ev: &InputEvent, _w, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.run_extension_search(cx);
-            }
-        })
+        cx.subscribe_in(
+            &ext_search_input,
+            window,
+            |this, _, ev: &InputEvent, _w, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.run_extension_search(cx);
+                }
+            },
+        )
         .detach();
 
-        cx.subscribe_in(&overlay_input, window, |this, _, ev: &InputEvent, window, cx| {
-            match ev {
+        cx.subscribe_in(
+            &overlay_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     this.refresh_overlay_results(cx);
                 }
@@ -266,22 +296,30 @@ impl GlesWorkbench {
                     this.accept_first_overlay_result(window, cx);
                 }
                 _ => {}
-            }
-        })
+            },
+        )
         .detach();
 
-        cx.subscribe_in(&new_item_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.commit_new_item(window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &new_item_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.commit_new_item(window, cx);
+                }
+            },
+        )
         .detach();
 
-        cx.subscribe_in(&in_file_find_input, window, |this, _, ev: &InputEvent, _w, cx| {
-            if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                this.update_in_file_find_count(cx);
-            }
-        })
+        cx.subscribe_in(
+            &in_file_find_input,
+            window,
+            |this, _, ev: &InputEvent, _w, cx| {
+                if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    this.update_in_file_find_count(cx);
+                }
+            },
+        )
         .detach();
 
         let new_branch_input =
@@ -301,11 +339,9 @@ impl GlesWorkbench {
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from(r"C:\"));
-        let first_term_title = default_profile.label.clone();
         let first_term = cx.new(|cx| {
             TerminalView::new(
                 1,
-                first_term_title,
                 default_profile,
                 initial_cwd,
                 palette.clone(),
@@ -321,7 +357,21 @@ impl GlesWorkbench {
         }];
 
         let installed_exts = ext_manager.list_installed();
+        let weak = cx.weak_entity();
+        // 程序直接移除窗口时不会触发系统关闭回调。
+        cx.on_release(|this, cx| {
+            if let Err(error) = this.persist(cx) {
+                eprintln!("写入工作区会话失败：{error}");
+            }
+        }).detach();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |this, cx| this.can_leave(sessions::Exit::Close, cx))
+                .unwrap_or(true)
+        });
         let mut wb = Self {
+            motion: None,
+            workspace_menu: false,
+            pending_exit: None,
             focus_handle: cx.focus_handle(),
             data_dir,
             settings,
@@ -347,6 +397,8 @@ impl GlesWorkbench {
             search_opts: SearchOptions::default(),
             search_hits: Vec::new(),
             search_status: None,
+            collapsed_git: BTreeSet::new(),
+            loading_history: false,
             git_status: RepoStatus::default(),
             commit_input,
             show_commit_history: true,
@@ -399,6 +451,13 @@ impl GlesWorkbench {
     fn apply_theme(&mut self, palette: GlesPalette, cx: &mut Context<Self>) {
         self.palette = palette.clone();
         apply_palette_to_component_theme(&palette, cx);
+        for tab in &self.tabs {
+            if let OpenTabKind::Code { editor, .. } = &tab.kind {
+                editor.update(cx, |st, cx| {
+                    st.refresh(cx);
+                });
+            }
+        }
         for grp in &self.terminal_groups {
             for pane in &grp.panes {
                 pane.update(cx, |t, _| t.set_palette(palette.clone()));
@@ -432,7 +491,40 @@ impl GlesWorkbench {
     }
 
     pub fn open_workspace(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let trusted = !self.settings.workspace_trust_enabled || self.trust_store.is_trusted(&folder);
+        self.workspace_menu = false;
+        if self.workspace_root.as_ref() == Some(&folder) {
+            cx.notify();
+            return;
+        }
+        if !folder.is_dir() {
+            self.status_toast = Some(format!("目录不可用：{}", folder.display()));
+            cx.notify();
+            return;
+        }
+        if !self.can_leave(sessions::Exit::Switch(folder.clone()), cx) {
+            return;
+        }
+        self.enter_folder(folder, window, cx);
+    }
+    fn enter_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.clear();
+        self.active_tab = None;
+        self.motion = None;
+        self.expanded_commit_hash = None;
+        self.expanded_commit_files.clear();
+        self.collapsed_git.clear();
+        self.search_hits.clear();
+        self.search_status = None;
+        self.branch_picker_open = false;
+        self.commit_menu_open = false;
+        self.new_item_creating = None;
+        self.in_file_find_open = false;
+        self.commit_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.new_branch_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        let trusted =
+            !self.settings.workspace_trust_enabled || self.trust_store.is_trusted(&folder);
         self.workspace_root = Some(folder.clone());
         self.workspace_trusted = trusted;
         self.trust_modal_open = !trusted;
@@ -443,13 +535,9 @@ impl GlesWorkbench {
         self.save_settings();
         window.set_window_title(&gles_core::window_title(Some(&folder)));
 
-        self.rebuild_file_tree();
         self.refresh_git_status();
-        if let Some(grp) = self.terminal_groups.get(self.active_terminal_group)
-            && let Some(pane) = grp.panes.get(self.active_terminal_pane)
-        {
-            pane.update(cx, |t, _| t.restart(&folder));
-        }
+        self.restore_session(&folder, window, cx);
+        self.rebuild_file_tree();
         self.status_toast = Some(format!(
             "已打开项目：{}",
             gles_core::normalize_display_path(&folder)
@@ -492,18 +580,74 @@ impl GlesWorkbench {
                 is_dir,
                 expanded,
             });
-            if expanded && depth < 12 {
+            if (expanded || self.motion.as_ref().is_some_and(|m| m.path == path)) && depth < 12 {
                 self.walk_tree_dir(&path, depth + 1);
             }
         }
     }
 
+    pub(crate) fn load_history(&mut self, cx: &mut Context<Self>) {
+        if self.loading_history {
+            return;
+        }
+        let Some(root) = self.git_status.repo_root.clone() else {
+            return;
+        };
+        let Some(first) = self.git_status.commits.first() else {
+            return;
+        };
+        let tip = first.hash.clone();
+        let skip = self.git_status.commits.len();
+        self.loading_history = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let path = root.clone();
+            let hash = tip.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { gles_git::history_page(&path, &hash, skip) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_history = false;
+                let status = &mut this.git_status;
+                if status.repo_root.as_ref() == Some(&root)
+                    && status.commits.len() == skip
+                    && status.commits.first().is_some_and(|c| c.hash == tip)
+                {
+                    match result {
+                        Ok((rows, more)) => {
+                            status.commits.extend(rows);
+                            status.more_commits = more;
+                        }
+                        Err(e) => this.status_toast = Some(format!("加载历史失败：{e}")),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn refresh_git_status(&mut self) {
+        let old = std::mem::take(&mut self.git_status);
         self.git_status = self
             .workspace_root
             .as_deref()
             .map(gles_git::read_status)
             .unwrap_or_default();
+        if old.repo_root == self.git_status.repo_root
+            && old.commits.len() > self.git_status.commits.len()
+            && self
+                .git_status
+                .commits
+                .first()
+                .is_some_and(|c| c.hash == old.commits[0].hash)
+        {
+            self.git_status
+                .commits
+                .extend(old.commits.into_iter().skip(self.git_status.commits.len()));
+            self.git_status.more_commits = old.more_commits;
+        }
         if let Some(hash) = self.expanded_commit_hash.clone()
             && let Some(root) = &self.git_status.repo_root
         {
@@ -534,14 +678,12 @@ impl GlesWorkbench {
         let prof = profile.unwrap_or_else(|| self.shell_profiles[0].clone());
         let id = self.next_terminal_id;
         self.next_terminal_id += 1;
-        let title = prof.label.clone();
         let cwd = self.current_terminal_cwd();
         let palette = self.palette.clone();
         let font_family = self.settings.editor_font_family.clone();
         let font_size = self.settings.terminal_font_size;
-        let entity = cx.new(|cx| {
-            TerminalView::new(id, title, prof, cwd, palette, font_family, font_size, cx)
-        });
+        let entity =
+            cx.new(|cx| TerminalView::new(id, prof, cwd, palette, font_family, font_size, cx));
         let fh = entity.read(cx).focus_handle(cx);
         self.terminal_groups.push(TerminalGroup {
             id,
@@ -561,18 +703,18 @@ impl GlesWorkbench {
             self.create_terminal_group(None, window, cx);
             return;
         }
-        let g_idx = self.active_terminal_group.min(self.terminal_groups.len() - 1);
+        let g_idx = self
+            .active_terminal_group
+            .min(self.terminal_groups.len() - 1);
         let prof = self.shell_profiles[0].clone();
         let id = self.next_terminal_id;
         self.next_terminal_id += 1;
-        let title = prof.label.clone();
         let cwd = self.current_terminal_cwd();
         let palette = self.palette.clone();
         let font_family = self.settings.editor_font_family.clone();
         let font_size = self.settings.terminal_font_size;
-        let entity = cx.new(|cx| {
-            TerminalView::new(id, title, prof, cwd, palette, font_family, font_size, cx)
-        });
+        let entity =
+            cx.new(|cx| TerminalView::new(id, prof, cwd, palette, font_family, font_size, cx));
         let fh = entity.read(cx).focus_handle(cx);
         let grp = &mut self.terminal_groups[g_idx];
         grp.panes.push(entity);
@@ -638,7 +780,8 @@ impl GlesWorkbench {
         cx: &mut Context<Self>,
     ) -> Entity<EditorState> {
         let initial_text = doc.text();
-        let lang = doc.language.id.to_string();
+        let lang = doc.language.id;
+
         let editor = cx.new(|cx| {
             let mut st = EditorState::new(window, cx)
                 .language(lang)
@@ -646,6 +789,8 @@ impl GlesWorkbench {
                 .searchable(true)
                 .default_value(initial_text);
             st.set_soft_wrap(false, window, cx);
+            syntax::install(&mut st, doc, cx);
+            st.refresh(cx);
             st
         });
         cx.subscribe_in(&editor, window, move |this, ed, ev: &InputEvent, _w, cx| {
@@ -714,8 +859,10 @@ impl GlesWorkbench {
         );
         if needs_path {
             if let Some(root) = &self.workspace_root {
-                let fallback = root.join(format!("untitled-{}.txt", idx + 1));
-                if let Some(OpenTabKind::Code { doc, .. }) = self.tabs.get_mut(idx).map(|t| &mut t.kind) {
+                let fallback = sessions::untitled_path(root, idx);
+                if let Some(OpenTabKind::Code { doc, .. }) =
+                    self.tabs.get_mut(idx).map(|t| &mut t.kind)
+                {
                     if let Err(err) = doc.save_as(&fallback) {
                         self.status_toast = Some(format!("保存失败：{err}"));
                     } else {
@@ -725,7 +872,7 @@ impl GlesWorkbench {
                     }
                 }
             } else {
-                self.open_custom_picker(PickMode::Folder, "选择保存目录", "保存到此目录", window, cx);
+                sessions::save_without_workspace(self, None, window, cx);
             }
             cx.notify();
             return;
@@ -1530,6 +1677,12 @@ impl GlesWorkbench {
         let key = ev.keystroke.key.as_str();
 
         if key == "escape" {
+            if self.workspace_menu || self.pending_exit.is_some() {
+                self.workspace_menu = false;
+                self.pending_exit = None;
+                cx.notify();
+                return;
+            }
             if self.overlay_mode.is_some() {
                 self.overlay_mode = None;
                 cx.notify();
@@ -1668,8 +1821,20 @@ impl Render for GlesWorkbench {
         let hover_bg = to_hsla(p.surface_hover);
         let danger = to_hsla(p.danger);
 
-        let show_restricted_banner =
-            self.workspace_root.is_some() && !self.workspace_trusted && !self.restricted_banner_dismissed;
+        if let Some(m) = &self.motion {
+            if m.start.elapsed().as_millis() >= 170 {
+                let closing = m.to == 0.;
+                self.motion = None;
+                if closing {
+                    self.rebuild_file_tree();
+                }
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        let show_restricted_banner = self.workspace_root.is_some()
+            && !self.workspace_trusted
+            && !self.restricted_banner_dismissed;
 
         div()
             .id("gles-workbench-root")
@@ -1949,6 +2114,10 @@ impl Render for GlesWorkbench {
                         ),
                 )
             })
+            .when(self.workspace_menu, |d| d.child(self.workspace_popup(cx)))
+            .when(self.pending_exit.is_some(), |d| {
+                d.child(self.exit_prompt(cx))
+            })
             // 6. 命令面板 / 快速打开文件浮层
             .when_some(self.overlay_mode, |d, mode| {
                 d.child(self.render_command_overlay(mode, cx))
@@ -2098,6 +2267,32 @@ impl GlesWorkbench {
                             .child("GlesCode"),
                     ),
             )
+            .child(
+                div()
+                    .id("workspace-switch")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(hover_bg)
+                    .text_xs()
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(accent))
+                    .child(
+                        self.workspace_root
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "工作区".into()),
+                    )
+                    .child(gles_icon(GlesIcon::ChevronDown, 12.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace_menu = true;
+                        cx.notify();
+                    })),
+            )
             // 左侧弹性拖动热区（支持最大化时拖动取消最大化 Aero Snap）
             .child(
                 div()
@@ -2219,7 +2414,11 @@ impl GlesWorkbench {
                             .text_color(text)
                             .cursor_pointer()
                             .hover(|s| s.bg(danger).text_color(gpui::white()))
-                            .on_click(|_, window, _| window.remove_window())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.can_leave(sessions::Exit::Close, cx) {
+                                    window.remove_window()
+                                }
+                            }))
                             .child(gles_icon(GlesIcon::Close, 13.5)),
                     ),
             )
@@ -2350,7 +2549,9 @@ impl GlesWorkbench {
                         SidebarTab::Explorer => self.render_explorer_sidebar(cx).into_any_element(),
                         SidebarTab::Search => self.render_search_sidebar(cx).into_any_element(),
                         SidebarTab::Scm => self.render_scm_sidebar(cx).into_any_element(),
-                        SidebarTab::Extensions => self.render_extensions_sidebar(cx).into_any_element(),
+                        SidebarTab::Extensions => {
+                            self.render_extensions_sidebar(cx).into_any_element()
+                        }
                     }),
             )
     }
@@ -2501,7 +2702,6 @@ impl GlesWorkbench {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap_0p5()
                     .children(self.tree_rows.iter().enumerate().map(|(i, row)| {
                         let path = row.path.clone();
                         let is_dir = row.is_dir;
@@ -2513,11 +2713,20 @@ impl GlesWorkbench {
                             .to_ascii_lowercase();
                         let badge = badges.get(&rel_key).copied();
                         let expanded = row.expanded;
+                        let transition = self
+                            .motion
+                            .as_ref()
+                            .filter(|m| path != m.path && path.starts_with(&m.path));
+                        let fraction = transition.map_or(1., Motion::progress);
+                        let closing = transition.is_some_and(|m| m.to == 0.);
                         div()
                             .id(("tree-row", i))
+                            .flex_none()
+                            .overflow_hidden()
+                            .h(px(27. * fraction))
+                            .opacity(fraction)
                             .pl(px(8.0 + row.depth as f32 * 14.0))
                             .pr_2()
-                            .py_1()
                             .rounded(px(5.0))
                             .cursor_pointer()
                             .flex()
@@ -2526,12 +2735,25 @@ impl GlesWorkbench {
                             .text_xs()
                             .hover(|s| s.bg(hover_bg))
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                if closing {
+                                    return;
+                                }
                                 if is_dir {
-                                    if this.expanded_dirs.contains(&path) {
-                                        this.expanded_dirs.remove(&path);
-                                    } else {
+                                    let was_open = this.expanded_dirs.remove(&path);
+                                    if !was_open {
                                         this.expanded_dirs.insert(path.clone());
                                     }
+                                    let from = this
+                                        .motion
+                                        .as_ref()
+                                        .filter(|m| m.path == path)
+                                        .map_or(if was_open { 1. } else { 0. }, Motion::progress);
+                                    this.motion = Some(Motion {
+                                        path: path.clone(),
+                                        start: std::time::Instant::now(),
+                                        from,
+                                        to: if was_open { 0. } else { 1. },
+                                    });
                                     this.rebuild_file_tree();
                                     cx.notify();
                                 } else {
@@ -2986,11 +3208,15 @@ impl GlesWorkbench {
                                     }))
                                     .child(
                                         div()
-                                            .when(active, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                                            .when(active, |d| {
+                                                d.font_weight(gpui::FontWeight::SEMIBOLD)
+                                            })
                                             .child(tab.title()),
                                     )
                                     .when(dirty, |d| {
-                                        d.child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(accent))
+                                        d.child(
+                                            div().w(px(7.0)).h(px(7.0)).rounded_full().bg(accent),
+                                        )
                                     })
                                     .child(
                                         div()
@@ -3180,41 +3406,53 @@ impl GlesWorkbench {
                                 .child(i18n::WELCOME_SUBTITLE),
                         )
                     })
-                    .children(actions.into_iter().enumerate().map(|(i, (ico, label, kbd, cmd))| {
-                        div()
-                            .id(("welcome-act", i))
-                            .h(px(44.0))
-                            .px_3()
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .hover(|s| s.bg(tint))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.execute_command(cmd, window, cx);
-                            }))
-                            .child(
+                    .children(
+                        actions
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (ico, label, kbd, cmd))| {
                                 div()
+                                    .id(("welcome-act", i))
+                                    .h(px(44.0))
+                                    .px_3()
+                                    .rounded(px(8.0))
+                                    .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .gap_3()
-                                    .child(div().text_color(accent).child(gles_icon(ico, 17.0)))
-                                    .child(div().text_sm().text_color(text).child(label)),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(5.0))
-                                    .bg(rail)
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(kbd),
-                            )
-                    })),
+                                    .justify_between()
+                                    .hover(|s| s.bg(tint))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.execute_command(cmd, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_color(accent)
+                                                    .child(gles_icon(ico, 17.0)),
+                                            )
+                                            .child(div().text_sm().text_color(text).child(label)),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(5.0))
+                                            .bg(rail)
+                                            .border_1()
+                                            .border_color(border)
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(kbd),
+                                    )
+                            }),
+                    )
+                    .when(!self.settings.recent_folders.is_empty(), |d| {
+                        d.child(self.recent_projects(true, cx))
+                    }),
             )
     }
 
@@ -3867,7 +4105,9 @@ impl GlesWorkbench {
             .active_tab
             .and_then(|i| self.tabs.get(i))
             .map(|t| match &t.kind {
-                OpenTabKind::Code { doc, .. } => (doc.language.display_name, doc.line_ending.label()),
+                OpenTabKind::Code { doc, .. } => {
+                    (doc.language.display_name, doc.line_ending.label())
+                }
                 OpenTabKind::Diff { .. } | OpenTabKind::CommitDiff { .. } => ("Diff 对比", "UTF-8"),
                 OpenTabKind::Settings => ("设置", ""),
             })
