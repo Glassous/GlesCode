@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,6 +15,10 @@ import (
 
 // ValidateInstallDir 校验安装目录可写、非根目录且不位于系统目录内。
 func ValidateInstallDir(dir string) error {
+	return validateInstallDir(DefaultSystem(), dir)
+}
+
+func validateInstallDir(sys *System, dir string) error {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return errors.New("请选择安装位置")
@@ -43,8 +46,25 @@ func ValidateInstallDir(dir string) error {
 	if pathInside(winDir, abs) || strings.EqualFold(filepath.Clean(abs), filepath.Clean(winDir)) {
 		return errors.New("不建议将用户级安装放入 Windows 系统目录，请选择其它目录")
 	}
+	// 仅允许空目录或当前安装清单确认的目录；拒绝共享目录和个人数据目录。
+	if sys.LocalAppData != "" && (pathInside(sys.userDataDir(), abs) || pathInside(abs, sys.userDataDir())) {
+		return errors.New("安装目录不能与 GlesCode 个人数据目录重叠")
+	}
+	if err := checkNoReparse(abs); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(abs, 0755); err != nil {
 		return fmt.Errorf("无法创建该目录（可能没有写入权限）：%w", err)
+	}
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 0 {
+		m, err := sys.loadManifest()
+		if err != nil || !sameInstallDir(m.InstallDir, abs) || len(m.Files) == 0 {
+			return errors.New("请选择空目录，或现有 GlesCode 的安装目录")
+		}
 	}
 	probe, err := os.CreateTemp(abs, ".gles-write-*")
 	if err != nil {
@@ -101,10 +121,10 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 		return nil, errors.New("安装包未嵌入负载文件，请重新构建安装程序")
 	}
 	emitStep(onProgress, 0, "准备安装", "正在校验安装目录")
-	if err := ValidateInstallDir(opts.Dir); err != nil {
+	if err := validateInstallDir(sys, opts.Dir); err != nil {
 		return nil, err
 	}
-	absDir, err := filepath.Abs(opts.Dir)
+	absDir, err := filepath.Abs(strings.TrimSpace(opts.Dir))
 	if err != nil {
 		return nil, err
 	}
@@ -112,10 +132,6 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	if closeRunning {
-		emitStep(onProgress, 1, "准备安装", "正在检查运行中的 GlesCode")
-		_ = CloseRunningProcesses(absDir)
 	}
 
 	totalBytes, err := zipUncompressedSize(payload)
@@ -127,6 +143,14 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 	}
 
 	oldManifest, _ := sys.loadManifest()
+	if err := validatePayloadOwnership(payload, absDir, oldManifest); err != nil {
+		return nil, err
+	}
+	if closeRunning {
+		emitStep(onProgress, 1, "准备安装", "正在检查运行中的 GlesCode")
+		_ = CloseRunningProcesses(absDir)
+	}
+
 	emitStep(onProgress, 2, "解压文件", "正在释放程序文件")
 	var lastPct = -1
 	written, created, _, err := extractZip(ctx, payload, absDir, func(done, total int64, current string) {
@@ -150,25 +174,13 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 	// 覆盖安装时删除旧包中本次已不存在的文件。
 	newSet := map[string]bool{}
 	for _, rel := range written {
-		newSet[strings.ToLower(filepath.FromSlash(rel))] = true
+		newSet[strings.ToLower(filepath.Clean(filepath.FromSlash(rel)))] = true
 	}
 	if oldManifest != nil && strings.EqualFold(oldManifest.InstallDir, absDir) {
 		for _, rel := range oldManifest.Files {
-			if !newSet[strings.ToLower(filepath.FromSlash(rel))] {
-				_ = os.Remove(filepath.Join(absDir, filepath.FromSlash(rel)))
+			if !newSet[strings.ToLower(filepath.Clean(filepath.FromSlash(rel)))] {
+				_ = removeOwnedFile(absDir, rel)
 			}
-		}
-	}
-	// 确保清单包含卸载器本体（即使负载未显式列入也补充）。
-	hasUninst := false
-	for _, rel := range written {
-		if strings.EqualFold(rel, "Uninstall.exe") {
-			hasUninst = true
-		}
-	}
-	if !hasUninst {
-		if _, serr := os.Stat(filepath.Join(absDir, "Uninstall.exe")); serr == nil {
-			written = append(written, "Uninstall.exe")
 		}
 	}
 
@@ -204,39 +216,53 @@ func Install(ctx context.Context, sys *System, opts Options, version string, pay
 
 func rollbackCreated(created []string, root string) {
 	for i := len(created) - 1; i >= 0; i-- {
-		_ = os.Remove(created[i])
-	}
-	removeEmptyDirs(root)
-}
-
-func removeEmptyDirs(root string) {
-	var dirs []string
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() && !strings.EqualFold(filepath.Clean(p), filepath.Clean(root)) {
-			dirs = append(dirs, p)
+		rel, err := filepath.Rel(root, created[i])
+		if err == nil {
+			_ = removeOwnedFile(root, rel)
 		}
-		return nil
-	})
-	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
-	for _, d := range dirs {
-		_ = os.Remove(d)
 	}
 }
 
 // Uninstall 移除程序文件、注册表、PATH 与快捷方式；是否删除用户数据由 uopts 决定。
 func Uninstall(ctx context.Context, sys *System, fallbackDir string, uopts UninstallOptions, onProgress func(Progress)) (string, error) {
-	m, _ := sys.loadManifest()
-	dir := ""
-	if m != nil {
-		dir = m.InstallDir
+	m, err := sys.loadManifest()
+	if err != nil || m.InstallDir == "" || len(m.Files) == 0 {
+		return "", errors.New("未找到有效安装清单，无法安全卸载；请先备份文件并恢复安装清单")
 	}
-	if dir == "" {
-		dir = fallbackDir
+	dir := filepath.Clean(m.InstallDir)
+	if !filepath.IsAbs(dir) || filepath.Dir(dir) == dir || (fallbackDir != "" && !sameInstallDir(dir, fallbackDir)) {
+		return "", errors.New("卸载器所在目录与安装清单不匹配")
 	}
-	if dir == "" {
-		return "", errors.New("未找到安装记录，无法确认卸载目录")
+	if err := checkNoReparse(dir); err != nil {
+		return "", err
 	}
-	_ = ctx
+	if sys.LocalAppData != "" && (pathInside(sys.userDataDir(), dir) || pathInside(dir, sys.userDataDir())) {
+		return "", errors.New("安装目录与个人数据目录重叠，无法安全卸载")
+	}
+	// 在修改系统集成信息前验证清单；只允许清单登记的普通文件。
+	hasUninstaller := false
+	for _, rel := range m.Files {
+		if _, err := ownedFilePath(dir, rel); err != nil {
+			return "", err
+		}
+		if strings.EqualFold(filepath.Clean(filepath.FromSlash(rel)), "Uninstall.exe") {
+			hasUninstaller = true
+		}
+	}
+	if !hasUninstaller {
+		return "", errors.New("安装清单未登记卸载器，无法安全卸载")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if uopts.DeleteUserData && (sys.LocalAppData == "" || !filepath.IsAbs(sys.userDataDir())) {
+		return "", errors.New("无法确认个人数据目录")
+	}
+	if uopts.DeleteUserData {
+		if err := checkNoReparse(sys.userDataDir()); err != nil {
+			return "", err
+		}
+	}
 
 	emitStep(onProgress, 5, "关闭进程", "正在关闭正在运行的 GlesCode")
 	_ = CloseRunningProcesses(dir)
@@ -245,28 +271,18 @@ func Uninstall(ctx context.Context, sys *System, fallbackDir string, uopts Unins
 	sys.removeShortcuts()
 
 	emitStep(onProgress, 32, "清理注册表", "正在移除右键菜单、文件关联与卸载项")
-	var exts []string
-	if m != nil {
-		exts = m.ExtensionsAdded
-	}
-	_ = sys.removeRegistry(exts)
+	_ = sys.removeRegistry(m.ExtensionsAdded)
 	_, _ = sys.updateUserPath(dir, true)
 
 	emitStep(onProgress, 52, "删除程序文件", "正在清理运行时与程序文件")
-	var targets []string
-	if m != nil {
-		for _, rel := range m.Files {
-			targets = append(targets, filepath.Join(dir, filepath.FromSlash(rel)))
-		}
-	}
-	targets = append(targets, filepath.Join(dir, "runtime"), filepath.Join(dir, "notices"))
-	for _, t := range targets {
-		if strings.EqualFold(filepath.Base(t), "Uninstall.exe") {
+	for _, rel := range m.Files {
+		if strings.EqualFold(filepath.Clean(filepath.FromSlash(rel)), "Uninstall.exe") {
 			continue // 当前正在运行的卸载器留待自删脚本删除
 		}
-		_ = os.RemoveAll(t)
+		if err := removeOwnedFile(dir, rel); err != nil {
+			return "", fmt.Errorf("清理程序文件失败：%w", err)
+		}
 	}
-	removeEmptyDirs(dir)
 
 	emitStep(onProgress, 78, "清理安装记录", "正在移除安装清单")
 	_ = os.Remove(sys.manifestPath())

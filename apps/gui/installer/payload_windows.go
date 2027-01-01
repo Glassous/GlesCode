@@ -18,6 +18,13 @@ func safeZipRel(name string) (string, error) {
 	if norm == "" || strings.HasPrefix(norm, "/") || strings.Contains(norm, ":") {
 		return "", fmt.Errorf("不安全的压缩包路径：%s", name)
 	}
+	// Windows normalizes trailing dots/spaces; reject aliases and traversal
+	// before comparing filenames with the install manifest.
+	for _, part := range strings.Split(strings.TrimSuffix(norm, "/"), "/") {
+		if part == "" || part == "." || part == ".." || strings.TrimRight(part, ". ") != part {
+			return "", fmt.Errorf("不安全的压缩包路径：%s", name)
+		}
+	}
 	rel := filepath.FromSlash(norm)
 	if !filepath.IsLocal(rel) {
 		return "", fmt.Errorf("压缩包路径越界：%s", name)

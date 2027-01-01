@@ -82,7 +82,10 @@ func (s *System) applyShortcuts(opts Options, dir string) error {
 }
 
 func (s *System) removeShortcuts() {
-	_ = os.RemoveAll(s.startMenuDir())
+	startDir := s.startMenuDir()
+	_ = os.Remove(filepath.Join(startDir, "GlesCode.lnk"))
+	_ = os.Remove(filepath.Join(startDir, "卸载 GlesCode.lnk"))
+	_ = os.Remove(startDir) // 只移除空目录，保留用户新增的快捷方式。
 	if desk, err := s.desktopDir(); err == nil && desk != "" {
 		_ = os.Remove(filepath.Join(desk, AppName+".lnk"))
 	}
