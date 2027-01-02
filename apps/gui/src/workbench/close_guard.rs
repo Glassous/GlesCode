@@ -137,7 +137,7 @@ impl GlesWorkbench {
     }
 
     /// 退出窗口或切换工作区的统一保护入口。
-    /// 返回 `true` 表示当前无未保存修改且已持久化会话，可直接离开；
+    /// 关闭窗口时先写入热退出备份，主动关闭标签或切换目录仍沿用确认流程。
     /// 返回 `false` 表示已启动逐个保存确认流程或持久化失败。
     pub(super) fn request_leave_workspace(
         &mut self,
@@ -151,7 +151,7 @@ impl GlesWorkbench {
             .enumerate()
             .filter_map(|(i, t)| self.is_tab_dirty_live(i, cx).then_some(t.id))
             .collect();
-        if dirty_ids.is_empty() {
+        if dirty_ids.is_empty() || matches!(after, AfterCloseAction::CloseWindow) {
             if let Err(e) = self.persist(cx) {
                 self.set_error_toast(format!("保存工作区会话失败：{e}"), cx);
                 return false;

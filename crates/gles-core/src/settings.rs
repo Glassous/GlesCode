@@ -98,6 +98,8 @@ pub struct AppSettings {
     pub window_width: f32,
     pub window_height: f32,
     pub sidebar_width: f32,
+    /// Git 更改列表占分栏区域的高度比例，None 表示按内容自动布局。
+    pub scm_changes_ratio: Option<f32>,
     pub panel_height: f32,
     pub terminal_list_width: f32,
     pub recent_folders: Vec<String>,
@@ -131,6 +133,7 @@ impl Default for AppSettings {
             window_width: 1280.0,
             window_height: 820.0,
             sidebar_width: 260.0,
+            scm_changes_ratio: None,
             panel_height: 240.0,
             terminal_list_width: 176.0,
             recent_folders: Vec::new(),
@@ -191,6 +194,7 @@ mod tests {
         let mut settings = AppSettings {
             theme_mode: ThemeMode::Dark,
             editor_font_size: 16.0,
+            scm_changes_ratio: Some(0.32),
             motion_preference: MotionPreference::Reduced,
             header_language: HeaderLanguage::Cpp,
             ..Default::default()
@@ -203,6 +207,7 @@ mod tests {
         let loaded = AppSettings::load_from(&path);
         assert_eq!(loaded.theme_mode, ThemeMode::Dark);
         assert_eq!(loaded.editor_font_size, 16.0);
+        assert_eq!(loaded.scm_changes_ratio, Some(0.32));
         assert_eq!(loaded.motion_preference, MotionPreference::Reduced);
         assert_eq!(loaded.header_language, HeaderLanguage::Cpp);
         assert!(loaded.minimap_enabled);
@@ -217,6 +222,7 @@ mod tests {
         fs::write(&path, r#"{"theme_mode":"system","tab_size":2}"#).unwrap();
         let loaded = AppSettings::load_from(&path);
         assert_eq!(loaded.tab_size, 2);
+        assert_eq!(loaded.scm_changes_ratio, None);
         assert!(loaded.minimap_enabled);
         assert!(loaded.indent_guides);
         assert!(loaded.code_folding);

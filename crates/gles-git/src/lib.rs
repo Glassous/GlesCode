@@ -6,7 +6,9 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-pub use diff::{DiffKind, DiffRow, FileDiff, LineChangeKind, compute_diff, compute_working_line_markers};
+pub use diff::{
+    DiffKind, DiffRow, FileDiff, LineChangeKind, compute_diff, compute_working_line_markers,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeKind {
@@ -144,15 +146,18 @@ pub fn read_status(workspace: &Path) -> RepoStatus {
     .filter(|s| !s.is_empty());
 
     let (ahead, behind) = if upstream.is_some() {
-        run_git(&root, &["rev-list", "--left-right", "--count", "HEAD...@{u}"])
-            .ok()
-            .and_then(|s| {
-                let mut parts = s.split_whitespace();
-                let a = parts.next()?.parse::<usize>().ok()?;
-                let b = parts.next()?.parse::<usize>().ok()?;
-                Some((a, b))
-            })
-            .unwrap_or((0, 0))
+        run_git(
+            &root,
+            &["rev-list", "--left-right", "--count", "HEAD...@{u}"],
+        )
+        .ok()
+        .and_then(|s| {
+            let mut parts = s.split_whitespace();
+            let a = parts.next()?.parse::<usize>().ok()?;
+            let b = parts.next()?.parse::<usize>().ok()?;
+            Some((a, b))
+        })
+        .unwrap_or((0, 0))
     } else {
         (0, 0)
     };
@@ -284,8 +289,10 @@ pub fn discard_file(repo_root: &Path, rel_path: &str, untracked: bool) -> Result
 }
 
 pub fn discard_all(repo_root: &Path) -> Result<()> {
-    let _ = run_git(repo_root, &["checkout", "--", "."]);
-    let _ = run_git(repo_root, &["clean", "-fd"]);
+    if !run_git(repo_root, &["ls-files", "--cached"])?.is_empty() {
+        run_git(repo_root, &["checkout", "--", "."])?;
+    }
+    run_git(repo_root, &["clean", "-fd"])?;
     Ok(())
 }
 
@@ -370,6 +377,13 @@ pub fn create_branch(repo_root: &Path, name: &str) -> Result<()> {
 
 pub fn checkout_branch(repo_root: &Path, name: &str) -> Result<()> {
     run_git(repo_root, &["checkout", name.trim()])?;
+    Ok(())
+}
+
+pub fn merge_branch(root: &Path, name: &str) -> Result<()> {
+    let branch = format!("refs/heads/{name}");
+    run_git(root, &["show-ref", "--verify", "--", &branch])?;
+    run_git(root, &["merge", "--no-edit", "--", &branch])?;
     Ok(())
 }
 
@@ -528,7 +542,12 @@ pub fn file_diff(repo_root: &Path, rel_path: &str, staged: bool) -> Result<FileD
     let (old_text, new_text, old_label, new_label) = if staged {
         let head = run_git(repo_root, &["show", &spec_head]).unwrap_or_default();
         let index = run_git(repo_root, &["show", &spec_index]).unwrap_or_default();
-        (head, index, "HEAD".to_string(), "已暂存 (Index)".to_string())
+        (
+            head,
+            index,
+            "HEAD".to_string(),
+            "已暂存 (Index)".to_string(),
+        )
     } else {
         let base = run_git(repo_root, &["show", &spec_index])
             .or_else(|_| run_git(repo_root, &["show", &spec_head]))
@@ -542,12 +561,98 @@ pub fn file_diff(repo_root: &Path, rel_path: &str, staged: bool) -> Result<FileD
         )
     };
     Ok(compute_diff(
-        rel_path,
-        &old_label,
-        &new_label,
-        &old_text,
-        &new_text,
+        rel_path, &old_label, &new_label, &old_text, &new_text,
     ))
+}
+
+/// 只修改索引中的一行。先核对整个视图，防止旧行号应用到已变动的文件。
+pub fn toggle_line(root: &Path, view: &FileDiff, index: usize, staged: bool) -> Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let path = &view.rel_path;
+    if path.contains(['\n', '\r', '\t', '"', '\\']) || file_diff(root, path, staged)? != *view {
+        bail!("文件已更改或路径不受支持，请刷新差异");
+    }
+    let row = view.rows.get(index).context("找不到差异行")?;
+    if row.kind == DiffKind::Equal {
+        bail!("该行没有更改");
+    }
+    let original = run_git(root, &["show", &format!(":{path}")])
+        .context("该文件尚未加入索引，请使用文件级暂存操作")?;
+    let target = if staged {
+        run_git(root, &["show", &format!("HEAD:{path}")]).unwrap_or_default()
+    } else {
+        fs::read_to_string(root.join(path))?.replace("\r\n", "\n")
+    };
+    if [&original, &target]
+        .iter()
+        .any(|s| s.contains(['\0', '\r', '\u{fffd}']) || (!s.is_empty() && !s.ends_with('\n')))
+    {
+        bail!("此文件的编码或行尾需要按整个文件处理");
+    }
+    let before = view.rows[..index]
+        .iter()
+        .filter(|r| {
+            if staged {
+                r.new_line.is_some()
+            } else {
+                r.old_line.is_some()
+            }
+        })
+        .count();
+    let (remove, add) = if staged {
+        (
+            row.new_line.map(|_| &row.new_text),
+            row.old_line.map(|_| &row.old_text),
+        )
+    } else {
+        (
+            row.old_line.map(|_| &row.old_text),
+            row.new_line.map(|_| &row.new_text),
+        )
+    };
+    let from = usize::from(remove.is_some());
+    let to = usize::from(add.is_some());
+    let mut patch = format!(
+        "--- \"a/{path}\"\n+++ \"b/{path}\"\n@@ -{},{from} +{},{to} @@\n",
+        before + from,
+        before + to
+    );
+    if let Some(line) = remove {
+        patch.push_str(&format!("-{line}\n"));
+    }
+    if let Some(line) = add {
+        patch.push_str(&format!("+{line}\n"));
+    }
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
+        .current_dir(root)
+        .args([
+            "apply",
+            "--cached",
+            "--unidiff-zero",
+            "--whitespace=nowarn",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let sent = child
+        .stdin
+        .take()
+        .context("无法传递差异")?
+        .write_all(patch.as_bytes());
+    let out = child.wait_with_output()?;
+    sent?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -563,6 +668,62 @@ mod tests {
         run_git(repo, &["config", "user.email", "test@example.invalid"]).unwrap();
         run_git(repo, &["config", "commit.gpgsign", "false"]).unwrap();
         tmp
+    }
+
+    #[test]
+    fn toggle_insert_and_delete_without_touching_worktree() {
+        let tmp = setup_temp_repo();
+        let root = tmp.path();
+        run_git(root, &["config", "core.autocrlf", "false"]).unwrap();
+        let file = "lines.txt";
+        fs::write(root.join(file), "one\ntwo\nthree\n").unwrap();
+        stage_all(root).unwrap();
+        commit(root, "initial").unwrap();
+        let working = "first\none\nthree\n";
+        fs::write(root.join(file), working).unwrap();
+        for kind in [DiffKind::Insert, DiffKind::Delete] {
+            for staged in [false, true] {
+                let view = file_diff(root, file, staged).unwrap();
+                let index = view.rows.iter().position(|row| row.kind == kind).unwrap();
+                toggle_line(root, &view, index, staged).unwrap();
+                assert_eq!(fs::read_to_string(root.join(file)).unwrap(), working);
+            }
+            assert_eq!(
+                run_git(root, &["show", ":lines.txt"]).unwrap(),
+                "one\ntwo\nthree\n"
+            );
+        }
+    }
+
+    #[test]
+    fn stage_line_and_merge_in_isolated_repo() {
+        let tmp = setup_temp_repo();
+        let root = tmp.path();
+        run_git(root, &["config", "core.autocrlf", "false"]).unwrap();
+        let file = "测试 file.txt";
+        fs::write(root.join(file), "one\ntwo\nthree\n").unwrap();
+        stage_all(root).unwrap();
+        commit(root, "base").unwrap();
+        let main = read_status(root).branch;
+        create_branch(root, "topic").unwrap();
+        fs::write(root.join(file), "ONE\ntwo\nTHREE\n").unwrap();
+        let diff = file_diff(root, file, false).unwrap();
+        toggle_line(root, &diff, 0, false).unwrap();
+        assert!(toggle_line(root, &diff, 0, false).is_err());
+        assert_eq!(
+            run_git(root, &["show", &format!(":{file}")]).unwrap(),
+            "ONE\ntwo\nthree\n"
+        );
+        toggle_line(root, &file_diff(root, file, true).unwrap(), 0, true).unwrap();
+        assert!(read_status(root).staged.is_empty());
+        stage_all(root).unwrap();
+        commit(root, "topic").unwrap();
+        checkout_branch(root, &main).unwrap();
+        merge_branch(root, "topic").unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(file)).unwrap(),
+            "ONE\ntwo\nTHREE\n"
+        );
     }
 
     #[test]

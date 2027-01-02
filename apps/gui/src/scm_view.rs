@@ -7,7 +7,7 @@ use gpui_component::input::Input;
 
 use crate::icons::{GlesIcon, gles_icon};
 use crate::theme::{to_hsla, to_hsla_alpha};
-use crate::workbench::GlesWorkbench;
+use crate::workbench::{DiscardTarget, GlesWorkbench};
 
 fn change_color(palette: &gles_core::theme::GlesPalette, kind: &ChangeKind) -> gpui::Hsla {
     match kind {
@@ -30,7 +30,7 @@ impl GlesWorkbench {
     pub(crate) fn render_scm_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
         let bg = to_hsla(p.paper);
-        let rail = to_hsla(p.rail);
+
         let border = to_hsla(p.line);
         let text = to_hsla(p.text);
         let muted = to_hsla(p.text_muted);
@@ -103,64 +103,66 @@ impl GlesWorkbench {
             files.sort_by(|(_, a), (_, b)| a.rel_path.split('/').cmp(b.rel_path.split('/')));
             'files: for (i, c) in files {
                 let mut parent = String::new();
-                for (depth, part) in c
-                    .rel_path
-                    .split('/')
-                    .take(c.rel_path.matches('/').count())
-                    .enumerate()
-                {
-                    if !parent.is_empty() {
-                        parent.push('/');
-                    }
-                    parent.push_str(part);
-                    let key = (group, parent.clone());
-                    let closed = self.collapsed_git.contains(&key);
-                    if paths.insert(parent.clone()) {
-                        rows.push(
-                            div()
-                                .id(gpui::SharedString::from(format!("{group}/{parent}")))
-                                .pl(px(8. + depth as f32 * 13.))
-                                .py_1()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .cursor_pointer()
-                                .hover(|d| d.bg(hover_bg))
-                                .child(gles_icon(
-                                    if closed {
-                                        GlesIcon::ChevronRight
-                                    } else {
-                                        GlesIcon::ChevronDown
-                                    },
-                                    12.,
-                                ))
-                                .child(gles_icon(
-                                    if closed {
-                                        GlesIcon::Folder
-                                    } else {
-                                        GlesIcon::FolderOpen
-                                    },
-                                    13.,
-                                ))
-                                .child(part.to_string())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.collapsed_git.remove(&key) {
-                                        this.collapsed_git.insert(key.clone());
-                                    }
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
-                        );
-                    }
-                    if closed {
-                        continue 'files;
+                if self.scm_tree {
+                    for (depth, part) in c
+                        .rel_path
+                        .split('/')
+                        .take(c.rel_path.matches('/').count())
+                        .enumerate()
+                    {
+                        if !parent.is_empty() {
+                            parent.push('/');
+                        }
+                        parent.push_str(part);
+                        let key = (group, parent.clone());
+                        let closed = self.collapsed_git.contains(&key);
+                        if paths.insert(parent.clone()) {
+                            rows.push(
+                                div()
+                                    .id(gpui::SharedString::from(format!("{group}/{parent}")))
+                                    .pl(px(8. + depth as f32 * 13.))
+                                    .py_1()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(hover_bg))
+                                    .child(gles_icon(
+                                        if closed {
+                                            GlesIcon::ChevronRight
+                                        } else {
+                                            GlesIcon::ChevronDown
+                                        },
+                                        12.,
+                                    ))
+                                    .child(gles_icon(
+                                        if closed {
+                                            GlesIcon::Folder
+                                        } else {
+                                            GlesIcon::FolderOpen
+                                        },
+                                        13.,
+                                    ))
+                                    .child(part.to_string())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.collapsed_git.remove(&key) {
+                                            this.collapsed_git.insert(key.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
+                            );
+                        }
+                        if closed {
+                            continue 'files;
+                        }
                     }
                 }
                 rows.push(
                     render_change_row(
-                        (group, i),
+                        (group, i, self.scm_tree),
                         c,
                         &repo_root,
                         p,
@@ -232,11 +234,7 @@ impl GlesWorkbench {
                             .text_color(accent)
                             .hover(|s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.branch_picker_open = !this.branch_picker_open;
-                                if this.branch_picker_open {
-                                    this.new_branch_input.update(cx, |st, cx| st.focus(window, cx));
-                                }
-                                cx.notify();
+                                this.show_branches(window, cx);
                             }))
                             .child(gles_icon(GlesIcon::GitBranch, 13.0))
                             .child(
@@ -252,6 +250,10 @@ impl GlesWorkbench {
                             .flex()
                             .items_center()
                             .gap_0p5()
+                            .child(
+                                action_icon_btn("scm-layout", if self.scm_tree {GlesIcon::Files} else {GlesIcon::Folder}, "切换列表/树视图", false)
+                                    .on_click(cx.listener(|this, _, _, cx| {this.scm_tree = !this.scm_tree; cx.notify();})),
+                            )
                             .child(
                                 action_icon_btn("scm-pull", GlesIcon::CloudDownload, "拉取", false)
                                     .on_click(cx.listener(|this, _, _w, cx| {
@@ -288,7 +290,7 @@ impl GlesWorkbench {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(Input::new(&self.commit_input))
+                    .child(gpui_component::input::Textarea::new(&self.commit_input))
                     .child(
                         div()
                             .relative()
@@ -366,7 +368,7 @@ impl GlesWorkbench {
                                             this.commit_menu_open = false;
                                             this.run_git_commit(window, cx);
                                         }))
-                                        .child("提交 (Commit)"),
+                                        .child("提交"),
                                 )
                                 .child(
                                     div()
@@ -408,7 +410,7 @@ impl GlesWorkbench {
                                             this.commit_menu_open = false;
                                             this.run_git_commit_amend(window, cx);
                                         }))
-                                        .child("追加提交 (Amend)"),
+                                        .child("修改上次提交"),
                                 ),
                         )
                     })
@@ -435,19 +437,12 @@ impl GlesWorkbench {
                                     this.run_git_sync(cx);
                                 }))
                                 .child(gles_icon(GlesIcon::Sync, 13.0))
-                                .child(format!("同步更改 (领先 {ahead} / 落后 {behind})")),
+                                .child(format!("同步更改 {behind}↓ {ahead}↑")),
                         )
                     }),
             )
-            // 3. 主滚动区：冲突 / 暂存的更改 / 更改 / 提交图谱 / 储藏
-            .child(
-                div()
-                    .id("scm-list-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
+            .child(self.render_scm_split(
+                div().flex().flex_col().flex_none()
                     // 冲突合并区
                     .when(conflicted_count > 0, |d| {
                         d.child(
@@ -635,7 +630,7 @@ impl GlesWorkbench {
                             }),
                     )
                     // 储藏 (Stashes)
-                    .child(
+                    .when(stash_count > 0, |d| d.child(
                         div()
                             .border_b_1()
                             .border_color(border)
@@ -747,291 +742,373 @@ impl GlesWorkbench {
                                                         .cursor_pointer()
                                                         .hover(|s| s.bg(bg).text_color(danger))
                                                         .on_click(cx.listener(move |this, _, _w, cx| {
-                                                            this.run_git_stash_drop(idx, cx);
+                                                            this.pending_discard = Some(DiscardTarget::Stash(idx));
+                                                            cx.notify();
                                                         }))
                                                         .child(gles_icon(GlesIcon::Trash, 11.5)),
                                                 ),
                                         )
                                 }))
                             }),
-                    )
-                    // 图形 (Commit Graph / 历史)
+                    )),
+                div()
+                    .py_1()
+                    .flex()
+                    .flex_col()
                     .child(
                         div()
+                            .id("scm-hdr-graph").flex_none()
+                            .px_2p5()
                             .py_1()
                             .flex()
-                            .flex_col()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.show_commit_history = !this.show_commit_history;
+                                cx.notify();
+                            }))
                             .child(
                                 div()
-                                    .id("scm-hdr-graph")
-                                    .px_2p5()
-                                    .py_1()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(hover_bg))
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.show_commit_history = !this.show_commit_history;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(text)
-                                            .child(div().text_color(muted).child(gles_icon(
-                                                if self.show_commit_history {
-                                                    GlesIcon::ChevronDown
-                                                } else {
-                                                    GlesIcon::ChevronRight
-                                                },
-                                                12.0,
-                                            )))
-                                            .child(format!("图形 ({commit_count})")),
-                                    ),
-                            )
-                            .when(self.show_commit_history, |list| {
-                                let mut lanes = Vec::new();
-                                list.children(self.git_status.commits.iter().enumerate().map(|(i, c)| {
-                                    let is_expanded = self.expanded_commit_hash.as_deref() == Some(c.hash.as_str());
-                                    let graph = GraphRow::next(&mut lanes, &c.hash, &c.parents);
-                                    let width = graph.width();
-
-                                    let hash = c.hash.clone();
-                                    let hash_files = c.hash.clone();
-                                    let refs = c.refs.clone();
-                                    div().relative().flex_none()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .id(("scm-commit-row", i)).pr_2().pl(px(width))
-                                                .py_1()
-                                                .flex()
-                                                .items_start()
-                                                .gap_2()
-                                                .cursor_pointer()
-                                                .bg(if is_expanded { to_hsla(p.selected) } else { gpui::transparent_black() })
-                                                .hover(|s| s.bg(hover_bg))
-                                                .on_click(cx.listener(move |this, _, _w, cx| {
-                                                    this.toggle_commit_expand(&hash, cx);
-                                                }))
-                                                // 右侧提交内容与 refs 徽章
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_0p5()
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(text)
-                                                                .overflow_hidden()
-                                                                .child(c.summary.clone()),
-                                                        )
-                                                        .when(!refs.is_empty(), |col| {
-                                                            col.child(
-                                                                div()
-                                                                    .flex()
-                                                                    .flex_wrap()
-                                                                    .gap_1()
-                                                                    .children(refs.into_iter().take(3).map(|r| {
-                                                                        div()
-                                                                            .px_1()
-                                                                            .rounded(px(3.0))
-                                                                            .bg(bg)
-                                                                            .border_1()
-                                                                            .border_color(accent)
-                                                                            .text_size(px(10.0))
-                                                                            .text_color(accent)
-                                                                            .child(r)
-                                                                    })),
-                                                            )
-                                                        })
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(10.5))
-                                                                .text_color(muted)
-                                                                .child(format!(
-                                                                    "{} · {} · {}",
-                                                                    c.short_hash, c.author, c.relative_date
-                                                                )),
-                                                        ),
-                                                ),
-                                        )
-                                        .when(is_expanded, |col| {
-                                            col.child(
-                                                div()
-                                                    .pl(px(width))
-                                                    .pr_2()
-                                                    .py_1()
-                                                    .bg(bg)
-                                                    .border_y_1()
-                                                    .border_color(border)
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_0p5()
-                                                    .children(self.expanded_commit_files.iter().enumerate().map(|(fi, cf)| {
-                                                        let h_open = hash_files.clone();
-                                                        let rel_open = cf.rel_path.clone();
-                                                        let (fname, _) = split_rel_path(&cf.rel_path);
-                                                        div()
-                                                            .id(("scm-cfile", i * 1000 + fi))
-                                                            .px_2()
-                                                            .py_0p5()
-                                                            .rounded(px(4.0))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .text_xs()
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.bg(hover_bg))
-                                                            .on_click(cx.listener(move |this, _, _w, cx| {
-                                                                this.open_commit_diff_tab(&h_open, &rel_open, cx);
-                                                            }))
-                                                            .child(
-                                                                div()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap_1p5()
-                                                                    .min_w(px(0.0))
-                                                                    .child(div().text_color(muted).child(gles_icon(GlesIcon::File, 12.0)))
-                                                                    .child(div().text_color(text).overflow_hidden().child(fname)),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                                    .text_color(change_color(p, &cf.kind))
-                                                                    .child(cf.kind.badge()),
-                                                            )
-                                                    })),
-                                            )
-                                        }).child(graph.paint(graph_colors))
-                                })).when(self.git_status.more_commits,|d|d.child(
-                                    div().id("more-history").flex_none().p_2().text_xs().text_color(accent).cursor_pointer()
-                                    .child(if self.loading_history{"加载中…"}else{"加载更早的提交"})
-                                    .on_click(cx.listener(|this,_,_,cx|this.load_history(cx)))))
-                            }),
-                    ),
-            )
-            // 分支切换与新建浮层
-            .when(self.branch_picker_open, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .occlude()
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .top(px(34.0))
-                        .left(px(8.0))
-                        .right(px(8.0))
-                        .p_2()
-                        .rounded(px(7.0))
-                        .bg(rail)
-                        .border_1()
-                        .border_color(accent)
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("切换或新建分支")
-                                .child(
-                                    div()
-                                        .id("scm-branch-close")
-                                        .cursor_pointer()
-                                        .text_color(muted)
-                                        .on_click(cx.listener(|this, _, _w, cx| {
-                                            this.branch_picker_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child(gles_icon(GlesIcon::Close, 12.0)),
-                                ),
-                        )
-                        .child(Input::new(&self.new_branch_input))
-                        .child(
-                            div()
-                                .id("scm-branch-create")
-                                .py_1()
-                                .rounded(px(4.0))
-                                .bg(accent)
-                                .text_color(accent_text)
-                                .text_xs()
-                                .text_center()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.run_git_create_branch(window, cx);
-                                }))
-                                .child("创建并切换到新分支"),
-                        )
-                        .child(
-                            div()
-                                .id("scm-branch-list")
-                                .max_h(px(180.0))
-                                .overflow_y_scroll()
+                                    .gap_1()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(text)
+                                    .child(div().text_color(muted).child(gles_icon(
+                                        if self.show_commit_history {
+                                            GlesIcon::ChevronDown
+                                        } else {
+                                            GlesIcon::ChevronRight
+                                        },
+                                        12.0,
+                                    )))
+                                    .child("源代码管理图"),
+                            ).child(div().text_xs().text_color(muted).child(format!("{branch_name} · {commit_count}"))
+                            ),
+                    )
+                    .when(self.show_commit_history, |list| {
+                        let mut lanes = Vec::new();
+                        list.child(div().id("history-scroll").flex_1().min_h_0().overflow_y_scroll().children(self.git_status.commits.iter().enumerate().map(|(i, c)| {
+                            let is_expanded = self.expanded_commit_hash.as_deref() == Some(c.hash.as_str());
+                            let graph = GraphRow::next(&mut lanes, &c.hash, &c.parents);
+                            let width = graph.width();
+                            let hash = c.hash.clone();
+                            let hash_files = c.hash.clone();
+                            let refs = c.refs.clone();
+                            div().relative().flex_none()
                                 .flex()
                                 .flex_col()
-                                .gap_0p5()
-                                .children(self.git_status.branches.iter().enumerate().map(|(bi, b)| {
-                                    let bname = b.name.clone();
-                                    let is_cur = b.is_current;
+                                .child(
                                     div()
-                                        .id(("scm-br-item", bi))
-                                        .flex_none()
-                                        .px_2()
+                                        .id(("scm-commit-row", i)).pr_2().pl(px(width))
                                         .py_1()
-                                        .rounded(px(4.0))
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_xs()
+                                        .h(px(28.)).items_center()
+                                        .gap_2()
                                         .cursor_pointer()
-                                        .bg(if is_cur { to_hsla(p.selected) } else { gpui::transparent_black() })
+                                        .bg(if is_expanded { to_hsla(p.selected) } else { gpui::transparent_black() })
                                         .hover(|s| s.bg(hover_bg))
                                         .on_click(cx.listener(move |this, _, _w, cx| {
-                                            if !is_cur {
-                                                this.run_git_checkout_branch(&bname, cx);
-                                            }
-                                            this.branch_picker_open = false;
-                                            cx.notify();
+                                            this.toggle_commit_expand(&hash, cx);
                                         }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(div().text_color(accent).child(gles_icon(GlesIcon::GitBranch, 12.0)))
-                                                .child(div().text_color(text).child(b.name.clone())),
-                                        )
-                                        .when(is_cur, |row| {
-                                            row.child(div().text_color(accent).child(gles_icon(GlesIcon::Check, 12.0)))
-                                        })
+                                        .child(div().flex_1().min_w_0().truncate().text_sm().text_color(text).child(c.summary.clone()))
+                                        .when_some(refs.first(), |d, name| d.child(
+                                            div().max_w(px(92.)).truncate().px_1().rounded_sm().bg(to_hsla_alpha(p.accent, 0.16))
+                                                .text_xs().text_color(accent).child(name.clone())
+                                        ))
+                                        .child(div().max_w(px(92.)).truncate().text_xs().text_color(muted).child(c.author.clone())),
+                                )
+                                .when(is_expanded, |col| {
+                                    col.child(
+                                        div()
+                                            .pl(px(width))
+                                            .pr_2()
+                                            .py_1()
+                                            .bg(bg)
+                                            .border_y_1()
+                                            .border_color(border)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(div().text_color(muted).text_xs().child(format!("{} · {} · {}", c.short_hash, c.author, c.relative_date)))
+                                            .children(refs.into_iter().map(|name| div().text_color(accent).text_xs().child(name)))
+                                            .children(self.expanded_commit_files.iter().enumerate().map(|(fi, cf)| {
+                                                let h_open = hash_files.clone();
+                                                let rel_open = cf.rel_path.clone();
+                                                let (fname, _) = split_rel_path(&cf.rel_path);
+                                                div()
+                                                    .id(("scm-cfile", i * 1000 + fi))
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(4.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(hover_bg))
+                                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                                        this.open_commit_diff_tab(&h_open, &rel_open, cx);
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .min_w(px(0.0))
+                                                            .child(div().text_color(muted).child(gles_icon(GlesIcon::File, 12.0)))
+                                                            .child(div().text_color(text).overflow_hidden().child(fname)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(change_color(p, &cf.kind))
+                                                            .child(cf.kind.badge()),
+                                                    )
+                                            })),
+                                    )
+                                }).child(graph.paint(graph_colors))
+                        })).when(self.git_status.more_commits,|d|d.child(
+                            div().id("more-history").flex_none().p_2().text_xs().text_color(accent).cursor_pointer()
+                            .child(if self.loading_history{"加载中…"}else{"加载更早的提交"})
+                            .on_click(cx.listener(|this,_,_,cx|this.load_history(cx))))))
+                    }),
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    pub(crate) fn render_discard_prompt(
+        &self,
+        target: &DiscardTarget,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let p = &self.palette;
+        let message = match target {
+            DiscardTarget::All => "放弃所有未暂存的更改并删除未跟踪的文件和目录？".to_string(),
+            DiscardTarget::File(path, true) => format!("永久删除未跟踪的 {path}？"),
+            DiscardTarget::File(path, false) => format!("放弃 {path} 的未暂存更改？"),
+            DiscardTarget::Stash(index) => format!("删除储藏 stash@{{{index}}}？"),
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::black().opacity(0.38))
+            .child(
+                div()
+                    .w(px(420.))
+                    .p_4()
+                    .rounded_md()
+                    .shadow_lg()
+                    .bg(to_hsla(p.rail))
+                    .text_color(to_hsla(p.text))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .text_sm()
+                    .child(message)
+                    .child(
+                        div()
+                            .text_color(to_hsla(p.text_muted))
+                            .child("此操作无法撤销。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("cancel-discard")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(to_hsla(p.surface_hover))
+                                    .cursor_pointer()
+                                    .child("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_discard = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("confirm-discard")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(to_hsla(p.danger))
+                                    .text_color(gpui::white())
+                                    .cursor_pointer()
+                                    .child("确认放弃")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.confirm_discard(cx)),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    pub(crate) fn render_branch_picker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = &self.palette;
+        let query = self.new_branch_input.read(cx).value().trim().to_lowercase();
+        let hover = to_hsla(p.surface_hover);
+        let muted = to_hsla(p.text_muted);
+        let merging = self.branch_merge;
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_start()
+            .justify_center()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.branch_picker_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("branch-picker")
+                    .relative()
+                    .mt(px(35.))
+                    .w(px(580.))
+                    .max_w_full()
+                    .h_auto()
+                    .p_2()
+                    .bg(to_hsla(p.rail))
+                    .rounded_md()
+                    .shadow_lg()
+                    .border_1()
+                    .border_color(to_hsla(p.line))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_sm()
+                    .text_color(to_hsla(p.text))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Input::new(&self.new_branch_input))
+                    .child(
+                        div()
+                            .id("branch-mode")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .h(px(26.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .child(gles_icon(GlesIcon::GitMerge, 15.))
+                            .child(if merging {
+                                "返回分支切换"
+                            } else {
+                                "合并分支…"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.branch_merge = !this.branch_merge;
+                                cx.notify();
+                            })),
+                    )
+                    .when(!merging, |d| {
+                        d.child(
+                            div()
+                                .id("branch-create")
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .h(px(26.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .child(gles_icon(GlesIcon::Plus, 15.))
+                                .child(format!(
+                                    "创建新分支… {}",
+                                    self.new_branch_input.read(cx).value()
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_git_create_branch(window, cx)
                                 })),
                         )
-                        .with_animation(
-                            "branch-enter",
-                            gpui::Animation::new(std::time::Duration::from_millis(130)),
-                            |d, t| d.top(px(28. + 6. * t)).opacity(t),
-                        )
-                )
-            })
-            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .border_t_1()
+                            .border_color(to_hsla(p.line))
+                            .px_2()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(if merging {
+                                format!("选择要合并到 {} 的分支", self.git_status.branch)
+                            } else {
+                                "签出分支".to_owned()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("branch-list")
+                            .max_h(px(288.))
+                            .overflow_y_scroll()
+                            .children(
+                                self.git_status
+                                    .branches
+                                    .iter()
+                                    .filter(|b| {
+                                        (!merging || !b.is_current)
+                                            && b.name.to_lowercase().contains(&query)
+                                    })
+                                    .enumerate()
+                                    .map(|(i, b)| {
+                                        let name = b.name.clone();
+                                        div()
+                                            .id(("branch", i))
+                                            .flex()
+                                            .items_center()
+                                            .h(px(26.))
+                                            .px_2()
+                                            .gap_2()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover))
+                                            .child(gles_icon(
+                                                if b.is_current {
+                                                    GlesIcon::Check
+                                                } else {
+                                                    GlesIcon::GitBranch
+                                                },
+                                                14.,
+                                            ))
+                                            .child(name.clone())
+                                            .child(
+                                                div()
+                                                    .text_color(muted)
+                                                    .text_xs()
+                                                    .child(b.upstream.clone().unwrap_or_default()),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_branch(&name, cx)
+                                            }))
+                                    }),
+                            ),
+                    )
+                    .with_animation(
+                        "branch-enter",
+                        gpui::Animation::new(std::time::Duration::from_millis(100)),
+                        |d, t| d.opacity(t),
+                    ),
+            )
     }
 }
 
 fn render_change_row(
-    id: (&'static str, usize),
+    id: (&'static str, usize, bool),
     change: &FileChange,
     repo_root: &Path,
     palette: &gles_core::theme::GlesPalette,
@@ -1053,18 +1130,22 @@ fn render_change_row(
 
     let root_open = repo_root.to_path_buf();
     let root_toggle = repo_root.to_path_buf();
-    let root_discard = repo_root.to_path_buf();
 
-    let (file_name, _) = split_rel_path(&change.rel_path);
+    let (file_name, directory) = split_rel_path(&change.rel_path);
     let badge_color = change_color(palette, &change.kind);
     let row_idx = id.1;
 
     div()
-        .id(id)
+        .id((id.0, id.1))
+        .group("change-row")
         .flex_none()
         .pr_2()
-        .pl(px(10. + 13. * change.rel_path.matches('/').count() as f32))
-        .py_1()
+        .pl(px(if id.2 {
+            10. + 13. * change.rel_path.matches('/').count() as f32
+        } else {
+            20.
+        }))
+        .h(px(22.))
         .cursor_pointer()
         .hover(|s| s.bg(hover_bg))
         .flex()
@@ -1088,13 +1169,18 @@ fn render_change_row(
                         .text_color(muted)
                         .child(gles_icon(GlesIcon::File, 12.5)),
                 )
-                .child(div().text_color(text).child(file_name)),
+                .child(div().text_color(badge_color).truncate().child(file_name))
+                .when(!id.2, |d| {
+                    d.child(div().text_color(muted).truncate().child(directory))
+                }),
         )
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_0p5()
+                .invisible()
+                .group_hover("change-row", |s| s.visible())
                 .child(
                     div()
                         .id((if is_staged { "scm-open-s" } else { "scm-open-u" }, row_idx))
@@ -1126,8 +1212,8 @@ fn render_change_row(
                             .text_color(muted)
                             .hover(|s| s.bg(bg).text_color(danger))
                             .on_click(cx.listener(move |this, _, _w, cx| {
-                                let _ = gles_git::discard_file(&root_discard, &rel_discard, is_untracked);
-                                this.refresh_git_status();
+                                this.pending_discard =
+                                    Some(DiscardTarget::File(rel_discard.clone(), is_untracked));
                                 cx.notify();
                                 cx.stop_propagation();
                             }))
@@ -1146,10 +1232,13 @@ fn render_change_row(
                         .text_color(muted)
                         .hover(|s| s.bg(bg).text_color(text))
                         .on_click(cx.listener(move |this, _, _w, cx| {
-                            if is_staged {
-                                let _ = gles_git::unstage_file(&root_toggle, &rel_toggle);
+                            let result = if is_staged {
+                                gles_git::unstage_file(&root_toggle, &rel_toggle)
                             } else {
-                                let _ = gles_git::stage_file(&root_toggle, &rel_toggle);
+                                gles_git::stage_file(&root_toggle, &rel_toggle)
+                            };
+                            if let Err(err) = result {
+                                this.set_error_toast(format!("更新暂存区失败：{err}"), cx);
                             }
                             this.refresh_git_status();
                             cx.notify();
@@ -1163,15 +1252,15 @@ fn render_change_row(
                             },
                             11.5,
                         )),
-                )
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .text_right()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(badge_color)
-                        .child(change.kind.badge()),
                 ),
+        )
+        .child(
+            div()
+                .w(px(14.0))
+                .text_right()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(badge_color)
+                .child(change.kind.badge()),
         )
 }
 

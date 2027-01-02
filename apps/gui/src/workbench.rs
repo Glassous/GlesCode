@@ -56,10 +56,11 @@ enum PaletteOverlayMode {
     QuickOpen,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum DragKind {
     SidebarWidth,
     PanelHeight,
+    ScmSplit { height: f32 },
     TerminalListWidth,
     TerminalSplit { group_idx: usize, left_idx: usize },
 }
@@ -70,6 +71,23 @@ struct ActiveDrag {
     start_x: f32,
     start_y: f32,
     initial_value: f32,
+}
+
+const SCM_DIVIDER: f32 = 6.;
+const SCM_MIN_LIST: f32 = 36.;
+const SCM_MIN_HISTORY: f32 = 58.;
+
+fn scm_height_ratio(requested: f32, height: f32) -> f32 {
+    let total = height.max(SCM_MIN_LIST + SCM_MIN_HISTORY + SCM_DIVIDER);
+    requested.clamp(SCM_MIN_LIST, total - SCM_MIN_HISTORY - SCM_DIVIDER) / total
+}
+
+#[test]
+fn scm_split_preserves_visible_sections() {
+    assert_eq!(scm_height_ratio(200., 500.), 0.4);
+    assert_eq!(scm_height_ratio(-100., 500.), 36. / 500.);
+    assert_eq!(scm_height_ratio(999., 500.), 436. / 500.);
+    assert_eq!(scm_height_ratio(0., 0.), 0.36);
 }
 
 struct TerminalGroup {
@@ -185,7 +203,14 @@ impl Motion {
     }
 }
 
+pub(crate) enum DiscardTarget {
+    All,
+    File(String, bool),
+    Stash(usize),
+}
+
 pub struct GlesWorkbench {
+    pub(crate) pending_discard: Option<DiscardTarget>,
     workspace_menu: bool,
     workspace_menu_motion: OverlayMotion,
     close_session: Option<close_guard::CloseSession>,
@@ -238,13 +263,15 @@ pub struct GlesWorkbench {
     pub(crate) collapsed_git: BTreeSet<(&'static str, String)>,
     pub(crate) loading_history: bool,
     pub(crate) git_status: RepoStatus,
-    pub(crate) commit_input: Entity<InputState>,
+    pub(crate) commit_input: Entity<gpui_component::input::TextareaState>,
     pub(crate) show_commit_history: bool,
     pub(crate) scm_staged_expanded: bool,
     pub(crate) scm_changes_expanded: bool,
     pub(crate) scm_stashes_expanded: bool,
     pub(crate) commit_menu_open: bool,
     pub(crate) branch_picker_open: bool,
+    pub(crate) branch_merge: bool,
+    pub(crate) scm_tree: bool,
     pub(crate) new_branch_input: Entity<InputState>,
     pub(crate) expanded_commit_hash: Option<String>,
     pub(crate) expanded_commit_files: Vec<CommitFileChange>,
@@ -295,7 +322,8 @@ impl GlesWorkbench {
         let trust_store = WorkspaceTrustStore::load_from(data_dir.join("trusted-workspaces.json"));
         let ext_manager = ExtensionManager::new(data_dir.join("extensions"));
 
-        let system_dark = is_system_dark_mode();
+        // 隔离的窗口冒烟测试采用固定主题，避免访问用户的个性化注册表项。
+        let system_dark = args.smoke_screenshot.is_none() && is_system_dark_mode();
         let system_reduced_motion = is_system_reduced_motion();
         let mut palette = GlesPalette::for_mode(settings.theme_mode, system_dark);
         if let Some(custom_name) = &settings.custom_theme_name
@@ -315,7 +343,9 @@ impl GlesWorkbench {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("在项目中搜索..."));
         let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("替换为..."));
         let commit_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入提交说明（按 Enter 或点击提交）")
+            gpui_component::input::TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .placeholder("消息 (Ctrl+Enter 提交)")
         });
         let ext_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索 Zed 官方扩展（按 Enter 检索）")
@@ -336,7 +366,13 @@ impl GlesWorkbench {
             &commit_input,
             window,
             |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
+                if matches!(
+                    ev,
+                    InputEvent::PressEnter {
+                        secondary: true,
+                        ..
+                    }
+                ) {
                     this.run_git_commit(window, cx);
                 }
             },
@@ -412,39 +448,35 @@ impl GlesWorkbench {
         .detach();
 
         let new_branch_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入新分支名，例如 feat/ui"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索分支或输入新分支名称"));
 
-        cx.subscribe_in(&new_branch_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.run_git_create_branch(window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &new_branch_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if this.branch_picker_open {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        let query = this.new_branch_input.read(cx).value().trim().to_owned();
+                        if let Some(name) = this
+                            .git_status
+                            .branches
+                            .iter()
+                            .find(|b| b.name == query)
+                            .map(|b| b.name.clone())
+                        {
+                            this.select_branch(&name, cx);
+                        } else if !this.branch_merge {
+                            this.run_git_create_branch(window, cx);
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+        )
         .detach();
 
         let shell_profiles = available_shells();
-        let default_profile = shell_profiles[0].clone();
-        let initial_cwd = args
-            .folder
-            .clone()
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from(r"C:\"));
-        let first_term = cx.new(|cx| {
-            TerminalView::new(
-                1,
-                default_profile,
-                initial_cwd,
-                palette.clone(),
-                settings.editor_font_family.clone(),
-                settings.terminal_font_size,
-                cx,
-            )
-        });
-        let terminal_groups = vec![TerminalGroup {
-            id: 1,
-            panes: vec![first_term],
-            ratios: vec![1.0],
-        }];
-
+        let terminal_groups = Vec::new();
         let installed_exts = ext_manager.list_installed();
         let lsp_inputs = Self::create_lsp_inputs(&settings, window, cx);
         let weak = cx.weak_entity();
@@ -508,6 +540,7 @@ impl GlesWorkbench {
             search_status: None,
             collapsed_git: BTreeSet::new(),
             loading_history: false,
+            pending_discard: None,
             git_status: RepoStatus::default(),
             commit_input,
             show_commit_history: true,
@@ -516,6 +549,8 @@ impl GlesWorkbench {
             scm_stashes_expanded: false,
             commit_menu_open: false,
             branch_picker_open: false,
+            branch_merge: false,
+            scm_tree: false,
             new_branch_input,
             expanded_commit_hash: None,
             expanded_commit_files: Vec::new(),
@@ -535,7 +570,7 @@ impl GlesWorkbench {
             terminal_groups,
             active_terminal_group: 0,
             active_terminal_pane: 0,
-            next_terminal_id: 2,
+            next_terminal_id: 1,
             shell_menu_open: false,
             overlay_mode: None,
             overlay_last_mode: PaletteOverlayMode::Commands,
@@ -550,8 +585,19 @@ impl GlesWorkbench {
             lsp_inputs,
         };
 
-        if let Some(folder) = args.folder {
-            wb.open_workspace(folder, window, cx);
+        if let Some(folder) = args
+            .folder
+            .or_else(|| sessions::startup_root(&wb.data_dir, &wb.settings.recent_folders))
+        {
+            if folder.is_dir() {
+                wb.enter_folder(folder, window, cx);
+            } else {
+                wb.set_error_toast(format!("目录不可用：{}", folder.display()), cx);
+            }
+        } else {
+            wb.restore_session(Path::new(""), window, cx);
+            wb.sidebar_anim
+                .snap(if wb.sidebar_visible { 1. } else { 0. });
         }
         if let Some(file) = args.open_file {
             wb.open_file_path(&file, window, cx);
@@ -743,6 +789,7 @@ impl GlesWorkbench {
         self.expanded_commit_hash = None;
         self.expanded_commit_files.clear();
         self.collapsed_git.clear();
+        self.pending_discard = None;
         self.search_hits.clear();
         self.search_status = None;
         self.branch_picker_open = false;
@@ -766,19 +813,17 @@ impl GlesWorkbench {
         window.set_window_title(&gles_core::window_title(Some(&folder)));
 
         self.refresh_git_status();
+
+        self.set_toast(
+            format!("已打开项目：{}", gles_core::normalize_display_path(&folder)),
+            cx,
+        );
         self.restore_session(&folder, window, cx);
+        self.rebuild_file_tree();
         self.sidebar_anim
             .snap(if self.sidebar_visible { 1.0 } else { 0.0 });
         self.panel_anim
             .snap(if self.panel_visible { 1.0 } else { 0.0 });
-        self.rebuild_file_tree();
-        self.set_toast(
-            format!(
-                "已打开项目：{}",
-                gles_core::normalize_display_path(&folder)
-            ),
-            cx,
-        );
     }
 
     fn rebuild_file_tree(&mut self) {
@@ -945,7 +990,11 @@ impl GlesWorkbench {
         let prof = self.shell_profiles[0].clone();
         let id = self.next_terminal_id;
         self.next_terminal_id += 1;
-        let cwd = self.current_terminal_cwd();
+        let cwd = self
+            .active_terminal_entity()
+            .map(|term| term.read(cx).working_directory())
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.current_terminal_cwd());
         let palette = self.palette.clone();
         let font_family = self.settings.editor_font_family.clone();
         let font_size = self.settings.terminal_font_size;
@@ -1295,16 +1344,7 @@ impl GlesWorkbench {
             return;
         }
         match Document::open_with_header_cpp(path, lsp_bridge::header_is_cpp(&self.settings)) {
-            Ok(doc) => {
-                let id = self.next_tab_id;
-                self.next_tab_id += 1;
-                let kind = self.build_code_tab_kind(doc, id, window, cx);
-                self.tabs.push(OpenTab { id, kind });
-                let new_idx = self.tabs.len() - 1;
-                self.activate_tab(new_idx, cx);
-                self.schedule_git_gutter_refresh(id, cx);
-                self.ensure_lsp_for_tab(id, cx);
-            }
+            Ok(doc) => self.open_document(doc, window, cx),
             Err(err) => {
                 self.set_error_toast(format!("打开文件失败：{err}"), cx);
             }
@@ -1314,12 +1354,21 @@ impl GlesWorkbench {
     fn new_untitled_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let doc = Document::new_untitled(self.untitled_seq);
         self.untitled_seq += 1;
+        self.open_document(doc, window, cx);
+    }
+
+    fn open_document(&mut self, doc: Document, window: &mut Window, cx: &mut Context<Self>) {
+        let has_path = doc.path.is_some();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let kind = self.build_code_tab_kind(doc, id, window, cx);
         self.tabs.push(OpenTab { id, kind });
         let new_idx = self.tabs.len() - 1;
         self.activate_tab(new_idx, cx);
+        if has_path {
+            self.schedule_git_gutter_refresh(id, cx);
+            self.ensure_lsp_for_tab(id, cx);
+        }
     }
 
     fn save_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1337,6 +1386,29 @@ impl GlesWorkbench {
         }
         if let Err(err) = self.save_tab_at_index(idx, cx) {
             self.set_error_toast(format!("保存失败：{err}"), cx);
+        }
+    }
+
+    pub(crate) fn toggle_diff_line(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(root) = self.git_status.repo_root.as_deref() else {
+            return;
+        };
+        let Some(OpenTabKind::Diff { diff, staged, .. }) =
+            self.active_tab.map(|i| &self.tabs[i].kind)
+        else {
+            return;
+        };
+        if !self.workspace_trusted {
+            self.set_error_toast("受限模式下无法修改暂存区", cx);
+            return;
+        }
+        let path = diff.rel_path.clone();
+        let staged = *staged;
+        let result = gles_git::toggle_line(root, diff, index, staged);
+        self.refresh_git_status();
+        self.open_diff_tab(&path, staged, cx);
+        if let Err(error) = result {
+            self.set_error_toast(format!("更新暂存区失败：{error}"), cx);
         }
     }
 
@@ -1515,16 +1587,30 @@ impl GlesWorkbench {
     }
 
     pub(crate) fn run_git_discard_all(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.git_status.repo_root.clone() else {
+        if !self.git_status.unstaged.is_empty() {
+            self.pending_discard = Some(DiscardTarget::All);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_discard(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.pending_discard.take() else {
             return;
         };
-        match gles_git::discard_all(&root) {
-            Ok(()) => {
-                self.refresh_git_status();
-                self.set_toast("已放弃所有工作区更改", cx);
-            }
+        let Some(root) = self.git_status.repo_root.as_deref() else {
+            return;
+        };
+        let result = match target {
+            DiscardTarget::All => gles_git::discard_all(root),
+            DiscardTarget::File(path, untracked) => gles_git::discard_file(root, &path, untracked),
+            DiscardTarget::Stash(index) => gles_git::stash_drop(root, index),
+        };
+        self.refresh_git_status();
+        match result {
+            Ok(()) => self.set_toast("已放弃所选更改", cx),
             Err(err) => self.set_error_toast(format!("放弃更改失败：{err}"), cx),
         }
+        cx.notify();
     }
 
     pub(crate) fn run_git_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1556,8 +1642,17 @@ impl GlesWorkbench {
             return;
         };
         let msg = self.commit_input.read(cx).value().to_string();
-        if self.git_status.staged.is_empty() && !self.git_status.unstaged.is_empty() {
-            let _ = gles_git::stage_all(&root);
+        if !amend && msg.trim().is_empty() {
+            self.set_error_toast("请先填写提交消息", cx);
+            return;
+        }
+        if !amend
+            && self.git_status.staged.is_empty()
+            && !self.git_status.unstaged.is_empty()
+            && let Err(err) = gles_git::stage_all(&root)
+        {
+            self.set_error_toast(format!("暂存失败：{err}"), cx);
+            return;
         }
         match gles_git::commit_with_options(&root, &msg, amend) {
             Ok(_) => {
@@ -1648,10 +1743,48 @@ impl GlesWorkbench {
         .detach();
     }
 
+    pub(crate) fn show_branches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.branch_picker_open = true;
+        self.branch_merge = false;
+        self.new_branch_input.update(cx, |st, cx| {
+            st.set_value("", window, cx);
+            st.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_branch(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.git_status.branch == name {
+            self.branch_picker_open = false;
+            cx.notify();
+            return;
+        }
+        if !self.workspace_trusted {
+            self.set_error_toast("受限模式下无法切换或合并分支", cx);
+            return;
+        }
+        self.branch_picker_open = false;
+        if !self.branch_merge {
+            self.run_git_checkout_branch(name, cx);
+        } else if let Some(root) = self.git_status.repo_root.clone() {
+            let result = gles_git::merge_branch(&root, name);
+            self.refresh_git_status();
+            match result {
+                Ok(()) => self.set_toast(format!("已合并 {name}"), cx),
+                Err(err) => self.set_error_toast(format!("合并未完成：{err}"), cx),
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn run_git_create_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.git_status.repo_root.clone() else {
             return;
         };
+        if !self.workspace_trusted {
+            self.set_error_toast("受限模式下无法创建分支", cx);
+            return;
+        }
         let name = self.new_branch_input.read(cx).value().trim().to_string();
         if name.is_empty() {
             return;
@@ -1709,19 +1842,6 @@ impl GlesWorkbench {
                 self.set_toast("已弹出储藏更改", cx);
             }
             Err(err) => self.set_error_toast(format!("弹出储藏失败：{err}"), cx),
-        }
-    }
-
-    pub(crate) fn run_git_stash_drop(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(root) = self.git_status.repo_root.clone() else {
-            return;
-        };
-        match gles_git::stash_drop(&root, index) {
-            Ok(()) => {
-                self.refresh_git_status();
-                self.set_toast("已删除储藏", cx);
-            }
-            Err(err) => self.set_error_toast(format!("删除储藏失败：{err}"), cx),
         }
     }
 
@@ -2185,6 +2305,22 @@ impl GlesWorkbench {
         }
         let mods = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
+        if self.pending_discard.is_some() {
+            if key == "escape" {
+                self.pending_discard = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.branch_picker_open {
+            if key == "escape" {
+                self.branch_picker_open = false;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
 
         if self.has_close_prompt() {
             if key == "escape" {
@@ -2352,6 +2488,9 @@ impl GlesWorkbench {
         match drag.kind {
             DragKind::SidebarWidth => {
                 self.settings.sidebar_width = (drag.initial_value + dx).clamp(180.0, 560.0);
+            }
+            DragKind::ScmSplit { height } => {
+                self.settings.scm_changes_ratio = Some(scm_height_ratio(drag.initial_value + dy, height));
             }
             DragKind::PanelHeight => {
                 let max_h = (f32::from(window.viewport_size().height) - 180.0).max(200.0);
@@ -2861,11 +3000,17 @@ impl Render for GlesWorkbench {
                         ),
                 )
             })
+            .when(self.branch_picker_open, |d| {
+                d.child(self.render_branch_picker(cx))
+            })
             .when(self.workspace_menu_motion.is_visible(), |d| {
                 d.child(self.workspace_popup(cx))
             })
             .when_some(self.tab_context_menu.clone(), |d, menu| {
                 d.child(self.render_tab_context_menu(menu, cx))
+            })
+            .when_some(self.pending_discard.as_ref(), |d, target| {
+                d.child(self.render_discard_prompt(target, cx))
             })
             .when(self.has_close_prompt(), |d| {
                 d.child(self.render_close_prompt(cx))
@@ -3263,6 +3408,78 @@ impl GlesWorkbench {
                         )
                     })
             }))
+    }
+
+    pub(crate) fn render_scm_split(
+        &self,
+        changes: gpui::Div,
+        history: gpui::Div,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        // 使用本次布局的实际高度，避免把标题栏、提交框和缩放比例算进拖动距离。
+        let height = Rc::new(std::cell::Cell::new(0.0_f32));
+        let list_height = Rc::new(std::cell::Cell::new(0.0_f32));
+        let measured = height.clone();
+        let measured_list = list_height.clone();
+        let ratio = self.settings.scm_changes_ratio;
+        let expanded = self.show_commit_history;
+        let dragging = matches!(self.drag_state.map(|d| d.kind), Some(DragKind::ScmSplit { .. }));
+        let accent = to_hsla(self.palette.accent);
+        let border = to_hsla(self.palette.line);
+        let hover = to_hsla_alpha(self.palette.accent, 0.45);
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_prepaint(move |bounds, _, _| measured.set(bounds.size.height.into()))
+            .child(
+                div()
+                    .id("scm-list-scroll")
+                    .when(!expanded, |d| d.flex_1().min_h_0())
+                    .when(expanded, |d| {
+                        let d = d.min_h(px(SCM_MIN_LIST));
+                        match ratio {
+                            Some(r) => d.h(gpui::relative(r.clamp(0., 1.))),
+                            None => d.max_h(gpui::relative(0.60)),
+                        }
+                    })
+                    .overflow_y_scroll()
+                    .on_prepaint(move |bounds, _, _| measured_list.set(bounds.size.height.into()))
+                    .child(changes),
+            )
+            .when(expanded, |d| d.child(
+                div()
+                    .id("scm-resize")
+                    .w_full()
+                    .h(px(SCM_DIVIDER))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .hover(move |s| s.bg(hover))
+                    .child(div().w_full().h(px(if dragging { 2. } else { 1. }))
+                        .bg(if dragging { accent } else { border }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        if ev.click_count >= 2 {
+                            this.drag_state = None;
+                            this.settings.scm_changes_ratio = None;
+                            this.save_settings();
+                        } else if height.get() > 0. {
+                            this.drag_state = Some(ActiveDrag {
+                                kind: DragKind::ScmSplit { height: height.get() },
+                                start_x: ev.position.x.into(),
+                                start_y: ev.position.y.into(),
+                                initial_value: list_height.get(),
+                            });
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+            ))
+            .child(history.when(expanded, |d| d.flex_1().min_h(px(SCM_MIN_HISTORY))).when(!expanded, |d| d.flex_none()))
     }
 
     fn render_sidebar(&self, open_fraction: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4231,6 +4448,11 @@ impl GlesWorkbench {
                         &self.palette,
                         &self.settings.editor_font_family,
                         self.settings.editor_font_size,
+                        match self.tabs[active_idx].kind {
+                            OpenTabKind::Diff { staged, .. } => Some(staged),
+                            _ => None,
+                        },
+                        cx,
                     )
                 }
                 OpenTabKind::Settings => self.render_settings_view(cx).into_any_element(),
@@ -4273,7 +4495,9 @@ impl GlesWorkbench {
             .justify_center()
             .child(
                 div()
-                    .w(px(330.0))
+                    .w(px(if is_no_folder { 330. } else { 440. }))
+                    .max_w_full()
+                    .px_3()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -4284,15 +4508,60 @@ impl GlesWorkbench {
                             .items_center()
                             .justify_center()
                             .gap_3()
-                            .child(gles_brand_badge(44.0, p))
+                            .when(is_no_folder, |d| d.child(gles_brand_badge(44.0, p)))
+                            .when(!is_no_folder, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(accent)
+                                        .child(gles_icon(GlesIcon::FolderOpen, 30.)),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_size(px(34.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(text)
-                                    .child("GlesCode"),
+                                    .truncate()
+                                    .child(
+                                        self.workspace_root
+                                            .as_deref()
+                                            .and_then(Path::file_name)
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| "GlesCode".into()),
+                                    ),
                             ),
                     )
+                    .when_some(self.workspace_root.as_ref(), |d, root| {
+                        let status = &self.git_status;
+                        d.child(
+                            div()
+                                .text_center()
+                                .truncate()
+                                .text_color(muted)
+                                .text_sm()
+                                .child(gles_core::normalize_display_path(root)),
+                        )
+                        .when(status.repo_root.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(accent)
+                                    .child(gles_icon(GlesIcon::GitBranch, 14.))
+                                    .child(status.branch.clone())
+                                    .child(format!(
+                                        "{} 个更改 · {} 个已暂存 · {} 个冲突",
+                                        status.unstaged.len(),
+                                        status.staged.len(),
+                                        status.conflicted.len()
+                                    )),
+                            )
+                        })
+                        .child(div().mt_3().text_color(muted).text_xs().child("项目操作"))
+                    })
                     .when(is_no_folder, |d| {
                         d.child(
                             div()
@@ -4347,9 +4616,43 @@ impl GlesWorkbench {
                                     )
                             }),
                     )
-                    .when(!self.settings.recent_folders.is_empty(), |d| {
-                        d.child(self.recent_projects(true, cx))
-                    }),
+                    .when_some(self.workspace_root.as_ref(), |d, root| {
+                        let files = self
+                            .closed_tabs
+                            .iter()
+                            .rev()
+                            .filter(|record| record.path.starts_with(root) && record.path.is_file())
+                            .take(4);
+                        d.when(files.clone().next().is_some(), |d| {
+                            d.child(div().mt_2().text_xs().text_color(muted).child("最近关闭"))
+                                .children(files.enumerate().map(|(i, record)| {
+                                    let path = record.path.clone();
+                                    div()
+                                        .id(("project-file", i))
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .truncate()
+                                        .text_sm()
+                                        .text_color(accent)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(tint))
+                                        .child(
+                                            path.strip_prefix(root)
+                                                .unwrap_or(&path)
+                                                .display()
+                                                .to_string(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_file_path(&path, window, cx)
+                                        }))
+                                }))
+                        })
+                    })
+                    .when(
+                        is_no_folder && !self.settings.recent_folders.is_empty(),
+                        |d| d.child(self.recent_projects(true, cx)),
+                    ),
             )
     }
 
@@ -5243,16 +5546,64 @@ impl GlesWorkbench {
                                 .items_center()
                                 .gap_1()
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.execute_command(CommandId::ShowScm, window, cx);
-                                    this.branch_picker_open = true;
+                                    this.refresh_git_status();
+                                    this.show_branches(window, cx);
                                 }))
-                                .child(gles_icon(GlesIcon::GitBranch, 12.0))
-                                .child(self.git_status.branch.clone())
-                                .when(ahead > 0 || behind > 0, |el| {
-                                    el.child(gles_icon(GlesIcon::Sync, 11.0))
-                                        .child(format!("{ahead}/{behind}"))
-                                }),
+                                .child(gles_icon(GlesIcon::GitBranch, 14.0))
+                                .child(format!(
+                                    "{}{}{}{}",
+                                    self.git_status.branch,
+                                    if self.git_status.unstaged.is_empty() {
+                                        ""
+                                    } else {
+                                        "*"
+                                    },
+                                    if self.git_status.staged.is_empty() {
+                                        ""
+                                    } else {
+                                        "+"
+                                    },
+                                    if self.git_status.conflicted.is_empty() {
+                                        ""
+                                    } else {
+                                        "!"
+                                    }
+                                )),
                         )
+                        .when(self.git_status.has_remote, |d| {
+                            d.child(
+                                div()
+                                    .id("sb-sync")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1()
+                                    .hover(|s| s.bg(to_hsla(p.surface_hover)))
+                                    .child(gles_icon(
+                                        if self.git_status.upstream.is_some() {
+                                            GlesIcon::Sync
+                                        } else {
+                                            GlesIcon::CloudUpload
+                                        },
+                                        14.,
+                                    ))
+                                    .when(ahead + behind > 0, |d| {
+                                        d.child(format!("{behind}↓ {ahead}↑"))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.workspace_trusted {
+                                            if this.git_status.upstream.is_some() {
+                                                this.run_git_sync(cx);
+                                            } else {
+                                                this.run_git_push(cx);
+                                            }
+                                        } else {
+                                            this.set_error_toast("受限模式下无法同步", cx);
+                                        }
+                                    })),
+                            )
+                        })
                     })
                     .when(self.workspace_root.is_some(), |d| {
                         d.child(
