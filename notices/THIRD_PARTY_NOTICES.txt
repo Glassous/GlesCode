@@ -40,6 +40,14 @@ GlesCode incorporates the following third-party Rust crates under permissive ope
 11. windows-rs (windows, windows-registry) - Copyright (c) Microsoft Corporation
     Licensed under MIT / Apache-2.0
 
+12. wasmparser (wasm-tools) - Copyright (c) Bytecode Alliance
+    Licensed under the Apache License, Version 2.0 with LLVM Exception
+
+13. Zstandard (zstd, zstd-rs) - Copyright (c) Meta Platforms, Inc. and affiliates; Alexandre Bury
+    Licensed under the BSD 3-Clause License
+    https://github.com/facebook/zstd
+
 Full Apache-2.0 text: https://www.apache.org/licenses/LICENSE-2.0
 Full MIT text: https://opensource.org/licenses/MIT
 Full MPL-2.0 text: https://www.mozilla.org/en-US/MPL/2.0/
+Full BSD-3-Clause text: https://opensource.org/licenses/BSD-3-Clause

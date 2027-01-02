@@ -62,8 +62,18 @@ impl System {
         apk.set_string("", &exe)?;
         apk.set_string("Path", &dir_str)?;
 
-        let _ = self.remove_context_menu();
-        let _ = self.remove_file_assoc(None);
+        if CURRENT_USER.open(self.reg_path(DIR_SHELL_KEY_REL)).is_ok()
+            || CURRENT_USER
+                .open(self.reg_path(DIR_BG_SHELL_KEY_REL))
+                .is_ok()
+        {
+            let _ = self.remove_context_menu();
+        }
+        if CURRENT_USER.open(self.reg_path(PROG_ID_KEY_REL)).is_ok()
+            || CURRENT_USER.open(self.reg_path(APP_CLASS_KEY_REL)).is_ok()
+        {
+            let _ = self.remove_file_assoc(None);
+        }
 
         if opts.context_menu {
             write_shell_command(

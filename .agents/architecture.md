@@ -4,7 +4,8 @@
 
 仓库采用纯 Rust Cargo Workspace：
 - `crates/` 存放不依赖 GUI 的核心能力（配置与色板、工作区信任、增量 Rope 文档模型与原生 LSP 客户端、本地词语补全、ripgrep 全局搜索、Git 状态/Diff 与行号区变更计算、ConPTY 终端仿真、Zed WASM 扩展管理、Windows 安装卸载安全引擎）。
-- `apps/gui/` 存放基于 `gpui 0.3` + `gpui-component 1.2`（均为 Apache-2.0 许可）的 Windows 原生 GPU 渲染主程序、克制动效引擎、GPU 自绘小地图、统一关闭保护、自绘目录选择器以及纯 Rust 图形安装/卸载程序。
+- `apps/gui/` 存放基于 `gpui 0.3` + `gpui-component 1.2`（均为 Apache-2.0 许可）的 Windows 原生 GPU 渲染主程序、克制动效引擎、GPU 自绘小地图、统一关闭保护与自绘目录选择器。
+- `apps/installer/` 存放独立轻量的纯 Rust Win32 + Direct2D/DirectWrite 图形安装/卸载向导（`GlesCodeSetup`、`Uninstall`）及 BCJ + Zstd PE Overlay 打包工具（`gles-pack`），与主程序解耦以显著压缩安装器、卸载器与安装包体积，并采用原生 COM `IShellLinkW` 实现亚秒级安装。
 - 根目录 `build.ps1` 负责构建 `dist/GlesCode.exe`、`dist/Uninstall.exe` 与 `release/GlesCode-*-win-x64-setup.exe`，完全不依赖 Code OSS、WebView2、Node.js 或 Go。
 
 ## 启动、安全与关闭保护

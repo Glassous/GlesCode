@@ -4,7 +4,8 @@ use std::path::Path;
 use anyhow::Result;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SMTO_NOTIMEOUTIFNOTHUNG, SendMessageTimeoutW,
+    WM_SETTINGCHANGE,
 };
 use windows_registry::{CURRENT_USER, Type};
 
@@ -143,8 +144,8 @@ fn broadcast_environment_change() {
             WM_SETTINGCHANGE,
             WPARAM(0),
             LPARAM(wide.as_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            5000,
+            SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG,
+            300,
             Some(&mut result),
         );
     }

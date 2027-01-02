@@ -12,7 +12,9 @@ use crate::ownership::{
     check_no_reparse, owned_file_path, remove_owned_file, same_install_dir,
     validate_payload_ownership,
 };
-use crate::payload::{PayloadChanges, zip_uncompressed_size};
+use crate::payload::{
+    PayloadChanges, PayloadSource, payload_uncompressed_size_from_source, read_archive_header,
+};
 use crate::process::{close_running_processes, path_inside, running_pids};
 use crate::types::{CODE_EXTENSIONS, Manifest, Options, Progress, System, UninstallOptions};
 
@@ -117,18 +119,44 @@ pub fn disk_free_bytes(dir: &Path) -> Result<u64> {
 }
 
 pub fn payload_uncompressed_size(data: &[u8]) -> Result<u64> {
-    zip_uncompressed_size(data)
+    payload_uncompressed_size_from_source(&PayloadSource::Bytes(data))
 }
 
 pub fn has_running_processes(dir: &Path) -> bool {
+    if !dir.exists() {
+        return false;
+    }
     running_pids(dir).map(|v| !v.is_empty()).unwrap_or(false)
 }
 
 pub fn install<F>(
     sys: &System,
-    mut opts: Options,
+    opts: Options,
     version: &str,
     payload: &[u8],
+    close_running: bool,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<Manifest>
+where
+    F: FnMut(Progress),
+{
+    install_from_source(
+        sys,
+        opts,
+        version,
+        &PayloadSource::Bytes(payload),
+        close_running,
+        cancel,
+        on_progress,
+    )
+}
+
+pub fn install_from_source<F>(
+    sys: &System,
+    mut opts: Options,
+    version: &str,
+    payload: &PayloadSource<'_>,
     close_running: bool,
     cancel: Option<&AtomicBool>,
     mut on_progress: F,
@@ -148,7 +176,8 @@ where
     let abs_dir = PathBuf::from(opts.dir.trim());
     opts.dir = abs_dir.to_string_lossy().to_string();
 
-    let total_bytes = zip_uncompressed_size(payload).context("安装包损坏或格式无效")?;
+    let header = read_archive_header(payload).context("安装包损坏或格式无效")?;
+    let total_bytes = header.total_uncompressed_size;
     if let Ok(free) = disk_free_bytes(&abs_dir) {
         let needed = total_bytes.saturating_add(64 << 20);
         if free < needed {
@@ -160,8 +189,8 @@ where
     }
 
     let old_manifest = sys.load_manifest().ok();
-    let replacements = validate_payload_ownership(payload, &abs_dir, old_manifest.as_ref())?;
-    if close_running {
+    let replacements = validate_payload_ownership(&header, &abs_dir, old_manifest.as_ref())?;
+    if close_running && abs_dir.exists() {
         on_progress(Progress {
             percent: 1,
             step: "准备安装".into(),
@@ -184,19 +213,20 @@ where
             }
             changes.backup(&abs_dir, target)?;
         }
-        let mut written = changes.extract_zip(cancel, payload, &abs_dir, |done, total, cur| {
-            let pct = 2
-                + (done
-                    .saturating_mul(86)
-                    .checked_div(total)
-                    .unwrap_or(0)
-                    .min(86) as u8);
-            on_progress(Progress {
-                percent: pct,
-                step: "解压文件".into(),
-                detail: cur.to_string(),
-            });
-        })?;
+        let mut written =
+            changes.extract_payload(cancel, &header, payload, &abs_dir, |done, total, cur| {
+                let pct = 2
+                    + (done
+                        .saturating_mul(86)
+                        .checked_div(total)
+                        .unwrap_or(0)
+                        .min(86) as u8);
+                on_progress(Progress {
+                    percent: pct,
+                    step: "解压文件".into(),
+                    detail: cur.to_string(),
+                });
+            })?;
         written.sort();
 
         let extensions = if opts.file_assoc {
@@ -217,7 +247,7 @@ where
         on_progress(Progress {
             percent: 90,
             step: "系统集成".into(),
-            detail: "正在写入环境变量与右键菜单".into(),
+            detail: "正在写入环境变量、右键菜单与快捷方式".into(),
         });
         let added = sys.apply_registry(&opts, &abs_dir, version, (total_bytes / 1024) as u32)?;
         let moved_dir = old_manifest.as_ref().is_some_and(|m| {
@@ -387,10 +417,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Seek, Write};
     use tempfile::tempdir;
     use windows_registry::CURRENT_USER;
-    use zip::write::SimpleFileOptions;
 
     struct TestEnv {
         sys: System,
@@ -420,21 +449,13 @@ mod tests {
 
     impl Drop for TestEnv {
         fn drop(&mut self) {
-            let _ = CURRENT_USER.remove_tree(format!(r"Software\GlesCodeRustTests\{}", self.reg_leaf));
+            let _ = CURRENT_USER
+                .remove_tree(format!(r"Software\GlesCodeRustTests\{}", self.reg_leaf));
         }
     }
 
-    fn make_payload(files: &[(&str, &str)]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        {
-            let mut zw = zip::ZipWriter::new(io::Cursor::new(&mut buf));
-            for (name, body) in files {
-                zw.start_file(*name, SimpleFileOptions::default()).unwrap();
-                zw.write_all(body.as_bytes()).unwrap();
-            }
-            zw.finish().unwrap();
-        }
-        buf
+    fn make_payload(files: &[(&str, &[u8])]) -> Vec<u8> {
+        crate::payload::pack_entries_to_vec(files, 3).unwrap()
     }
 
     #[test]
@@ -458,17 +479,22 @@ mod tests {
     fn end_to_end_install_upgrade_path_toggle_and_safe_uninstall() {
         let env = TestEnv::new();
         let dir = env._tmp.path().join("Programs").join("GlesCode");
+        // 含 >4KB 伪 PE 内容以验证 BCJ 编解码与 Zstd XXH64 帧校验端到端一致
+        let mut fake_exe = vec![0x90u8; 8192];
+        fake_exe[100..105].copy_from_slice(&[0xE8, 0x10, 0x02, 0x00, 0x00]);
+        fake_exe[4096..4101].copy_from_slice(&[0xE9, 0xF0, 0xFE, 0xFF, 0xFF]);
+
         let payload = make_payload(&[
-            ("GlesCode.exe", "bin-v1"),
-            ("Uninstall.exe", "uninst-v1"),
-            ("LICENSE", "MIT"),
-            ("notices/GPUI.txt", "Apache-2.0"),
+            ("GlesCode.exe", &fake_exe),
+            ("Uninstall.exe", b"uninst-v1"),
+            ("LICENSE", b"MIT"),
+            ("notices/GPUI.txt", b"Apache-2.0"),
         ]);
 
         let opts = Options::defaults_for(dir.to_string_lossy().to_string());
         let m = install(&env.sys, opts.clone(), "0.2.0", &payload, false, None, |_| {}).unwrap();
         assert_eq!(m.version, "0.2.0");
-        assert!(dir.join("GlesCode.exe").is_file());
+        assert_eq!(fs::read(dir.join("GlesCode.exe")).unwrap(), fake_exe);
         assert!(env.sys.start_menu_dir().join("GlesCode.lnk").is_file());
         assert!(env.sys.start_menu_dir().join("卸载 GlesCode.lnk").is_file());
 
@@ -487,15 +513,114 @@ mod tests {
             .ok()
             .and_then(|k| k.get_string("Path").ok())
             .unwrap_or_default();
-        assert!(!path_val.to_ascii_lowercase().contains(&dir.to_string_lossy().to_ascii_lowercase()));
+        assert!(!path_val
+            .to_ascii_lowercase()
+            .contains(&dir.to_string_lossy().to_ascii_lowercase()));
 
         // 安全卸载（不勾选删除个人数据）。
-        uninstall(&env.sys, Some(&dir), UninstallOptions { delete_user_data: false }, |_| {}).unwrap();
+        uninstall(
+            &env.sys,
+            Some(&dir),
+            UninstallOptions {
+                delete_user_data: false,
+            },
+            |_| {},
+        )
+        .unwrap();
         assert!(!dir.join("GlesCode.exe").exists());
         assert_eq!(fs::read_to_string(&user_note).unwrap(), "keep-me");
         assert_eq!(fs::read_to_string(&user_settings).unwrap(), "{}");
 
         // 无清单再次卸载必须拒绝。
         assert!(uninstall(&env.sys, Some(&dir), UninstallOptions::default(), |_| {}).is_err());
+    }
+
+    #[test]
+    fn reads_and_installs_from_pe_overlay_file_slice() {
+        let env = TestEnv::new();
+        let stage = env._tmp.path().join("stage");
+        fs::create_dir_all(stage.join("notices")).unwrap();
+        let mut fake_exe = vec![0xCCu8; 6000];
+        fake_exe[256..261].copy_from_slice(&[0xE8, 0x34, 0x12, 0x00, 0x00]);
+        fs::write(stage.join("GlesCode.exe"), &fake_exe).unwrap();
+        fs::write(stage.join("Uninstall.exe"), b"uninst-bin").unwrap();
+        fs::write(stage.join("notices/THIRD_PARTY.txt"), b"MIT").unwrap();
+
+        let stub_path = env._tmp.path().join("FakeSetup.exe");
+        let mut f = fs::File::create(&stub_path).unwrap();
+        f.write_all(b"MZ-FAKE-PE-STUB-HEADER-1234567890").unwrap();
+        let payload_offset = f.stream_position().unwrap();
+        let stats = crate::payload::pack_directory_to_file(&stage, &mut f, 3, false).unwrap();
+        crate::payload::write_overlay_trailer(&mut f, payload_offset, stats.archive_bytes).unwrap();
+        drop(f);
+
+        let src = crate::payload::open_embedded_overlay(&stub_path)
+            .unwrap()
+            .expect("overlay should be detected");
+        assert_eq!(
+            crate::payload::payload_uncompressed_size_from_source(&src).unwrap(),
+            stats.raw_bytes
+        );
+
+        let dest = env._tmp.path().join("InstallTarget");
+        let opts = Options::defaults_for(dest.to_string_lossy().to_string());
+        install_from_source(&env.sys, opts, "0.2.0", &src, false, None, |_| {}).unwrap();
+        assert_eq!(fs::read(dest.join("GlesCode.exe")).unwrap(), fake_exe);
+        assert_eq!(fs::read(dest.join("Uninstall.exe")).unwrap(), b"uninst-bin");
+    }
+
+    #[test]
+    fn benchmarks_and_verifies_built_release_setup_if_present() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap();
+        let setup_exe = root.join("release").join("GlesCode-0.2.0-win-x64-setup.exe");
+        let dist_gui = root.join("dist").join("GlesCode.exe");
+        let dist_uninst = root.join("dist").join("Uninstall.exe");
+        if !setup_exe.is_file() || !dist_gui.is_file() || !dist_uninst.is_file() {
+            return;
+        }
+
+        let env = TestEnv::new();
+        let dest = env._tmp.path().join("Programs").join("GlesCode");
+        let opts = Options::defaults_for(dest.to_string_lossy().to_string());
+
+        let t0 = std::time::Instant::now();
+        let src = crate::payload::open_embedded_overlay(&setup_exe)
+            .unwrap()
+            .expect("release setup must contain GLESOVL1 overlay");
+        let t_header = std::time::Instant::now();
+        let _header = crate::payload::read_archive_header(&src).unwrap();
+        let header_us = t_header.elapsed().as_micros();
+
+        let t_install = std::time::Instant::now();
+        let manifest =
+            install_from_source(&env.sys, opts, "0.2.0", &src, false, None, |_| {}).unwrap();
+        let install_ms = t_install.elapsed().as_millis();
+        let total_ms = t0.elapsed().as_millis();
+
+        assert_eq!(fs::read(dest.join("GlesCode.exe")).unwrap(), fs::read(&dist_gui).unwrap());
+        assert_eq!(
+            fs::read(dest.join("Uninstall.exe")).unwrap(),
+            fs::read(&dist_uninst).unwrap()
+        );
+        assert!(env.sys.start_menu_dir().join("GlesCode.lnk").is_file());
+        assert!(env.sys.start_menu_dir().join("卸载 GlesCode.lnk").is_file());
+        assert!(env.sys.desktop_dir().unwrap().join("GlesCode.lnk").is_file());
+
+        let t_uninst = std::time::Instant::now();
+        uninstall(&env.sys, Some(&dest), UninstallOptions::default(), |_| {}).unwrap();
+        let uninst_ms = t_uninst.elapsed().as_millis();
+        assert!(!dest.join("GlesCode.exe").exists());
+
+        println!(
+            "REAL SETUP BENCHMARK: files={} header={}us install={}ms total={}ms uninstall={}ms",
+            manifest.files.len(),
+            header_us,
+            install_ms,
+            total_ms,
+            uninst_ms
+        );
     }
 }

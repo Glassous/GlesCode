@@ -6,21 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 default-run = "GlesCode"
 
-[features]
-default = []
-installer-payload = []
-
 [[bin]]
 name = "GlesCode"
 path = "src/main.rs"
-
-[[bin]]
-name = "GlesCodeSetup"
-path = "src/bin/setup.rs"
-
-[[bin]]
-name = "Uninstall"
-path = "src/bin/uninstall.rs"
 
 [dependencies]
 anyhow.workspace = true
@@ -29,7 +17,6 @@ gles-core.workspace = true
 gles-editor.workspace = true
 gles-extensions.workspace = true
 gles-git.workspace = true
-gles-installer-core.workspace = true
 gles-search.workspace = true
 gles-terminal.workspace = true
 gpui.workspace = true

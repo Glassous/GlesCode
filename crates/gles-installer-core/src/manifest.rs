@@ -58,7 +58,7 @@ pub fn schedule_self_delete(dir: &Path, delete_user_data: bool) {
     }
     let mut ps = format!(
         "$exe = {}; $dir = {}; \
-         for ($i = 0; $i -lt 15; $i++) {{ Start-Sleep -Milliseconds 600; \
+         for ($i = 0; $i -lt 20; $i++) {{ Start-Sleep -Milliseconds 150; \
          try {{ [System.IO.File]::Delete($exe); break }} catch {{ continue }} }}; \
          try {{ [System.IO.Directory]::Delete($dir, $false) }} catch {{ }}",
         ps_quote(&exe.to_string_lossy()),
@@ -74,7 +74,7 @@ pub fn schedule_self_delete(dir: &Path, delete_user_data: bool) {
             && check_no_reparse(&data).is_ok()
         {
             ps.push_str(&format!(
-                "; $data = {}; for ($i = 0; $i -lt 15; $i++) {{ Start-Sleep -Milliseconds 600; \
+                "; $data = {}; for ($i = 0; $i -lt 20; $i++) {{ Start-Sleep -Milliseconds 150; \
                  try {{ if ([System.IO.Directory]::Exists($data)) {{ [System.IO.Directory]::Delete($data, $true) }}; break }} catch {{ continue }} }}",
                 ps_quote(&data.to_string_lossy())
             ));

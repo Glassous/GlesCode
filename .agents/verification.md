@@ -15,8 +15,8 @@ cargo test --workspace
 - `gles-search`：临时目录 `.gitignore` 过滤、全局正则/全词搜索、`nucleo` 模糊文件跳转。
 - `gles-git`：临时 Git 仓库内状态读取、Diff 计算、行号区增删改标记计算、暂存、提交与提交历史。
 - `gles-terminal`：在临时目录拉起真实 Windows ConPTY PowerShell 会话，执行命令并验证输出落盘与进程回收。
-- `gles-extensions`：构造本地 Zed 扩展（`extension.toml` + 扩展主题 JSON 语义/语法字段 + WASM 模块），验证 `wasmtime` 校验与完整主题字段保留。
-- `glescode-gui`：关闭保护状态机队列、墨灰雾蓝语法高亮表、7 档尺寸 Windows `.ico` 图标与全部 SVG 校验、动效引擎与减少动态效果、小地图大文件映射与采样、面包屑拆分、多标签重排与重名提示、查找命中验证、LSP 受限与未配置边界及本地补全兜底、内置 20+ Tree-sitter 语法高亮。
+- `gles-extensions`：构造本地 Zed 扩展（`extension.toml` + 扩展主题 JSON 语义/语法字段 + WASM 模块），验证 `wasmparser` 规范校验与完整主题字段保留。
+- `glescode-gui`：关闭保护状态机队列、墨灰雾蓝语法高亮表、7 档尺寸 Windows `.ico` 图标与全部 SVG 校验、动效引擎与减少动态效果、小地图大文件映射与采样、面包屑拆分、多标签重排与重名提示、查找命中验证、LSP 受限与未配置边界及本地补全兜底、内置 19 门 Tree-sitter 语法高亮及 SQL/C# 专用词法高亮与折叠。
 
 ## 窗口与视觉检查
 

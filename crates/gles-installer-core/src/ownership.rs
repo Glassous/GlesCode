@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -8,9 +7,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
 };
 use windows::core::PCWSTR;
-use zip::ZipArchive;
 
-use crate::payload::safe_zip_rel;
+use crate::payload::{ArchiveHeader, safe_zip_rel};
 use crate::types::Manifest;
 
 pub fn same_install_dir(a: &Path, b: &Path) -> bool {
@@ -30,19 +28,24 @@ fn normalize_cmp(p: &Path) -> String {
     trimmed.to_ascii_lowercase()
 }
 
+fn check_single_path_not_reparse(path: &Path) -> Result<()> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        bail!("不支持重解析点路径：{}", path.display());
+    }
+    Ok(())
+}
+
 pub fn check_no_reparse(path: &Path) -> Result<()> {
     let mut cur = path.to_path_buf();
     loop {
-        let wide: Vec<u16> = cur
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
-        if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-            bail!("不支持重解析点路径：{}", cur.display());
-        }
+        check_single_path_not_reparse(&cur)?;
         match cur.parent() {
             Some(parent) if parent != cur && !parent.as_os_str().is_empty() => {
                 cur = parent.to_path_buf();
@@ -96,10 +99,12 @@ pub fn remove_owned_file(root: &Path, rel: &str) -> Result<()> {
 }
 
 pub fn validate_payload_ownership(
-    payload: &[u8],
+    header: &ArchiveHeader,
     root: &Path,
     old: Option<&Manifest>,
 ) -> Result<Vec<PathBuf>> {
+    check_no_reparse(root)?;
+
     let mut owned = HashSet::new();
     if let Some(m) = old
         && same_install_dir(Path::new(&m.install_dir), root)
@@ -110,24 +115,27 @@ pub fn validate_payload_ownership(
         }
     }
 
-    let mut archive = ZipArchive::new(Cursor::new(payload))?;
     let mut replacements = Vec::new();
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i)?;
-        let entry_name = entry.name()?.into_owned();
-        let rel = safe_zip_rel(&entry_name)?;
-        let full = root.join(&rel);
-        check_no_reparse(&full)?;
-        if entry.is_dir() {
+    for entry in &header.entries {
+        let rel = safe_zip_rel(&entry.path)?;
+        // 仅检查 root 之下各相对段，避免重复上溯父目录直至磁盘根
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            check_single_path_not_reparse(&cur)?;
+        }
+        if entry.is_dir {
             continue;
         }
-        let full = owned_file_path(root, &entry_name)?;
-        match fs::symlink_metadata(&full) {
-            Ok(_) => {
-                if !owned.contains(&normalize_cmp(&full)) {
-                    bail!("安装包会覆盖非 GlesCode 文件：{}", full.display());
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    bail!("安装清单路径不是普通文件：{}", cur.display());
                 }
-                replacements.push(full);
+                if !owned.contains(&normalize_cmp(&cur)) {
+                    bail!("安装包会覆盖非 GlesCode 文件：{}", cur.display());
+                }
+                replacements.push(cur);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),

@@ -15,9 +15,10 @@ GlesCode 是面向 Windows 的 **100% 纯 Rust 原生轻量代码编辑器**，�
 | [crates/gles-search/](crates/gles-search/) | 基于 ripgrep 核心的全局搜索替换与 nucleo 模糊文件跳转 |
 | [crates/gles-git/](crates/gles-git/) | Git 状态、暂存/取消暂存/提交/历史、imara-diff 并排/内联计算与编辑器行号区变更标记 |
 | [crates/gles-terminal/](crates/gles-terminal/) | Windows ConPTY (`portable-pty`) + `alacritty_terminal` 终端仿真 |
-| [crates/gles-extensions/](crates/gles-extensions/) | 纯 Zed WASM 扩展生态（`extension.toml`、主题加载、`wasmtime` 沙箱与 Zed 扩展索引） |
-| [crates/gles-installer-core/](crates/gles-installer-core/) | Windows 安装/卸载安全引擎（清单、防重解析点、回滚、注册表、PATH、快捷方式） |
-| [apps/gui/](apps/gui/) | Windows 纯 Rust GPUI 桌面应用、动效引擎、GPU 小地图、关闭保护、自绘目录选择器与图形安装/卸载程序 |
+| [crates/gles-extensions/](crates/gles-extensions/) | 纯 Zed WASM 扩展生态（`extension.toml`、主题加载、`wasmparser` 规范校验与 WinHTTP 扩展索引） |
+| [crates/gles-installer-core/](crates/gles-installer-core/) | Windows 安装/卸载安全引擎（清单、防重解析点、回滚、BCJ+Zstd 固实归档、PE Overlay、注册表、PATH、原生 COM 快捷方式） |
+| [apps/gui/](apps/gui/) | Windows 纯 Rust GPUI 桌面应用、动效引擎、GPU 小地图、关闭保护与自绘目录选择器 |
+| [apps/installer/](apps/installer/) | 独立超轻量纯 Rust Win32 + Direct2D/DirectWrite 图形安装/卸载程序及 BCJ+Zstd 打包器 |
 | [build.ps1](build.ps1) | 从仓库根目录构建 Windows 可执行文件与安装包 |
 | [.agents/](.agents/) | 开发约定、架构说明与验证步骤 |
 
@@ -61,7 +62,7 @@ GlesCode **不内置语言服务器运行时，也不自动联网下载工具**�
 .\dist\GlesCode.exe .
 ```
 
-运行 `.\build.ps1 -Installer` 可直接编译纯 Rust GPUI 图形安装向导与卸载程序，并在 `release\` 生成 `GlesCode-0.2.0-win-x64-setup.exe` 与 `SHA256.txt`（无需 Inno Setup 或任何外部打包工具）。
+运行 `.\build.ps1 -Installer` 可直接编译纯 Rust 轻量图形安装向导、卸载程序与 BCJ+Zstd 固实打包器，并在 `release\` 生成 `GlesCode-0.2.0-win-x64-setup.exe` 与 `SHA256.txt`（无需 Inno Setup 或任何外部打包工具）。
 
 ## 开发与测试
 
