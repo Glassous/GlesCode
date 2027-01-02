@@ -1,8 +1,8 @@
 # GlesCode
 
-GlesCode 是面向 Windows 的 **100% 纯 Rust 原生轻量代码编辑器**，基于最新稳定版 **Rust 1.101+** 与 Zed 开源的 **GPUI（DirectX 11 + DirectWrite）** GPU 加速渲染框架构建，适合在本地项目中快速审查变更、编辑代码、运行命令并提交 Git。当前版本为 **0.2.0 纯 Rust 原生版**，支持 Windows x64。
+GlesCode 是面向 Windows 的 **100% 纯 Rust 原生轻量代码编辑器**，基于稳定版 **Rust 1.101+** 与 Zed 开源的 **GPUI（DirectX 11 + DirectWrite）** GPU 加速渲染框架构建，适合在本地项目中快速阅读代码、编辑多语言项目、查看并排/内联 Diff、运行命令并提交 Git。当前版本为 **0.2.0 纯 Rust 原生版**，支持 Windows x64。
 
-**零 Code OSS、零 WebView2、零 Electron、零 Node.js** —— 单个原生可执行文件即可启动运行。文件、搜索、Git 与扩展（Zed WASM 生态）共用左侧精简活动栏，中央多标签页用于代码编辑（内置 20+ 语言 Tree-sitter 高亮）和并排/内联 Diff 对比，底部集成 Windows ConPTY 终端。界面默认使用简体中文，深浅主题跟随系统，内置纯 Rust 自绘目录选择器与纯 Rust 图形安装/卸载程序。
+**零 Code OSS、零 WebView2、零 Electron、零 Node.js** —— 单个原生可执行文件即可启动运行。界面采用高对比度「**墨灰雾蓝**」（Ink-Mist Dark）深色与现代浅色双主题（默认跟随系统），配备全新六角 `G` 几何品牌图标、克制舒缓动效（完整支持系统减少动态效果）、文件面包屑导航、可拖拽多标签栏、多光标编辑、语法树代码折叠、行号区 Git 变更标记、右侧 GPU 自绘代码小地图，以及基于标准协议的多语言原生 LSP 接入与零依赖本地词语补全兜底。
 
 ## 仓库结构
 
@@ -10,14 +10,14 @@ GlesCode 是面向 Windows 的 **100% 纯 Rust 原生轻量代码编辑器**，�
 
 | 路径 | 内容 |
 | --- | --- |
-| [crates/gles-core/](crates/gles-core/) | 设置持久化、工作区信任存储、GlesCode 深浅色板、CLI 解析与中文命令表 |
-| [crates/gles-editor/](crates/gles-editor/) | Rope 文本模型、撤销重做、语言检测、页内查找替换与原生 LSP 客户端 |
+| [crates/gles-core/](crates/gles-core/) | 设置持久化（含动效/小地图/LSP 组配置）、工作区信任存储、墨灰雾蓝与浅色色板（WCAG 校验）、CLI 解析与中文命令表 |
+| [crates/gles-editor/](crates/gles-editor/) | Rope 增量文档模型、零分配脏检测、多语言检测（含 `.h` C/C++ 覆盖）、零依赖本地词语补全与通用原生 LSP 客户端 |
 | [crates/gles-search/](crates/gles-search/) | 基于 ripgrep 核心的全局搜索替换与 nucleo 模糊文件跳转 |
-| [crates/gles-git/](crates/gles-git/) | Git 状态、暂存/取消暂存/提交/历史与 imara-diff 并排/内联计算 |
+| [crates/gles-git/](crates/gles-git/) | Git 状态、暂存/取消暂存/提交/历史、imara-diff 并排/内联计算与编辑器行号区变更标记 |
 | [crates/gles-terminal/](crates/gles-terminal/) | Windows ConPTY (`portable-pty`) + `alacritty_terminal` 终端仿真 |
 | [crates/gles-extensions/](crates/gles-extensions/) | 纯 Zed WASM 扩展生态（`extension.toml`、主题加载、`wasmtime` 沙箱与 Zed 扩展索引） |
 | [crates/gles-installer-core/](crates/gles-installer-core/) | Windows 安装/卸载安全引擎（清单、防重解析点、回滚、注册表、PATH、快捷方式） |
-| [apps/gui/](apps/gui/) | Windows 纯 Rust GPUI 桌面应用、自绘目录选择器以及图形安装/卸载程序 |
+| [apps/gui/](apps/gui/) | Windows 纯 Rust GPUI 桌面应用、动效引擎、GPU 小地图、关闭保护、自绘目录选择器与图形安装/卸载程序 |
 | [build.ps1](build.ps1) | 从仓库根目录构建 Windows 可执行文件与安装包 |
 | [.agents/](.agents/) | 开发约定、架构说明与验证步骤 |
 
@@ -32,12 +32,25 @@ GlesCode 是面向 Windows 的 **100% 纯 Rust 原生轻量代码编辑器**，�
 | 浏览文件 | `Ctrl+Shift+E` |
 | 快速跳转文件 | `Ctrl+P` |
 | 全局搜索与替换 | `Ctrl+Shift+F` |
-| 页内查找与替换 | `Ctrl+F` |
+| 页内查找 / 替换 | `Ctrl+F` / `Ctrl+H` |
+| 多光标（选中下一处 / 全部匹配） | `Ctrl+D` / `Ctrl+Shift+L`、`Alt+点击`、`Ctrl+Alt+↑/↓` |
+| 切换行注释 / 移动或复制当前行 / 删除行 | `Ctrl+/`、`Alt+↑/↓`、`Shift+Alt+↑/↓`、`Ctrl+Shift+K` |
+| 触发代码补全 / 跳转到定义 | `Ctrl+Space` / `F12` |
+| 切换关闭标签 / 重新打开刚关闭标签 | `Ctrl+W` / `Ctrl+Shift+T` |
+| 切换代码小地图 | 命令面板「切换代码小地图」或设置页（默认开启） |
 | 查看 Git 变更与 Diff | `Ctrl+Shift+G`，点击变更文件打开 Diff |
 | 浏览与安装 Zed WASM 扩展 | `Ctrl+Shift+X` |
 | 打开或收起终端 | `Ctrl+反引号` |
-| 打开设置与工作区信任 | `Ctrl+,` |
+| 打开设置与工作区信任（含 LSP 配置） | `Ctrl+,` |
 | 打开命令面板 | `Ctrl+Shift+P` |
+
+## 多语言与本地 LSP 说明
+
+内置 20+ 语言 Tree-sitter 语法高亮与折叠，重点完善 **Rust、Python、JavaScript / JSX、TypeScript / TSX、C 与 C++**（`.h` 头文件支持在状态栏或设置页一键切换 C / C++ 归属）。
+
+GlesCode **不内置语言服务器运行时，也不自动联网下载工具**。可在「设置 → 语言服务 (LSP)」中按需填写本机已安装的语言服务器命令（或点击「填入推荐命令」快速填充 `rust-analyzer`、`pyright-langserver --stdio`、`typescript-language-server --stdio`、`clangd`）：
+- 仅在**受信任的工作区**打开匹配语言文件时按需启动，撤销信任、切换项目或关闭窗口时立即终止子进程并清空诊断。
+- 未配置、处于受限模式、正在索引或启动失败时，自动无感回退到**零依赖本地词语补全**。
 
 ## 从源码构建
 

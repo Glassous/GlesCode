@@ -6,7 +6,7 @@ pub const TRUST_DIALOG_BODY: &str =
     "GlesCode 提供保护工作区安全的受限模式。信任此文件夹后将启用语言服务器、WASM 扩展及工作区任务。";
 pub const TRUST_ACCEPT: &str = "是，我信任作者";
 pub const TRUST_DECLINE: &str = "否，我不信任";
-pub const RESTRICTED_BANNER: &str = "受限模式：部分自动化扩展与语言服务功能已禁用";
+pub const RESTRICTED_BANNER: &str = "受限模式：语言服务器与自动化扩展已禁用，保留本地词语补全与语法高亮";
 
 pub const SIDEBAR_EXPLORER: &str = "资源管理器";
 pub const SIDEBAR_SEARCH: &str = "搜索";
@@ -21,9 +21,22 @@ pub enum CommandId {
     SaveFile,
     SaveAll,
     CloseTab,
+    CloseOtherTabs,
+    CloseAllTabs,
+    ReopenClosedTab,
     QuickOpen,
     FindInFiles,
     FindInFile,
+    FindAndReplaceInFile,
+    SelectNextOccurrence,
+    SelectAllOccurrences,
+    FoldAll,
+    UnfoldAll,
+    ToggleWordWrap,
+    ToggleMinimap,
+    ToggleReducedMotion,
+    GoToDefinition,
+    TriggerCompletion,
     ShowExplorer,
     ShowSearch,
     ShowScm,
@@ -94,7 +107,25 @@ pub const COMMANDS: &[CommandMeta] = &[
         id: CommandId::CloseTab,
         label: "关闭当前标签页",
         shortcut: "Ctrl+W",
-        category: "视图",
+        category: "标签",
+    },
+    CommandMeta {
+        id: CommandId::CloseOtherTabs,
+        label: "关闭其他标签页",
+        shortcut: "",
+        category: "标签",
+    },
+    CommandMeta {
+        id: CommandId::CloseAllTabs,
+        label: "关闭全部标签页",
+        shortcut: "",
+        category: "标签",
+    },
+    CommandMeta {
+        id: CommandId::ReopenClosedTab,
+        label: "重新打开已关闭的标签页",
+        shortcut: "Ctrl+Shift+T",
+        category: "标签",
     },
     CommandMeta {
         id: CommandId::QuickOpen,
@@ -113,6 +144,66 @@ pub const COMMANDS: &[CommandMeta] = &[
         label: "在当前文件中查找",
         shortcut: "Ctrl+F",
         category: "编辑",
+    },
+    CommandMeta {
+        id: CommandId::FindAndReplaceInFile,
+        label: "在当前文件中查找并替换",
+        shortcut: "Ctrl+H",
+        category: "编辑",
+    },
+    CommandMeta {
+        id: CommandId::SelectNextOccurrence,
+        label: "选中下一处匹配（多光标）",
+        shortcut: "Ctrl+D",
+        category: "编辑",
+    },
+    CommandMeta {
+        id: CommandId::SelectAllOccurrences,
+        label: "选中全部匹配（多光标）",
+        shortcut: "Ctrl+Shift+L",
+        category: "编辑",
+    },
+    CommandMeta {
+        id: CommandId::FoldAll,
+        label: "折叠全部代码块",
+        shortcut: "",
+        category: "编辑",
+    },
+    CommandMeta {
+        id: CommandId::UnfoldAll,
+        label: "展开全部代码块",
+        shortcut: "",
+        category: "编辑",
+    },
+    CommandMeta {
+        id: CommandId::GoToDefinition,
+        label: "转到定义",
+        shortcut: "F12",
+        category: "语言",
+    },
+    CommandMeta {
+        id: CommandId::TriggerCompletion,
+        label: "触发智能补全",
+        shortcut: "Ctrl+Space",
+        category: "语言",
+    },
+    CommandMeta {
+        id: CommandId::ToggleWordWrap,
+        label: "切换自动换行",
+        shortcut: "Alt+Z",
+        category: "视图",
+    },
+    CommandMeta {
+        id: CommandId::ToggleMinimap,
+        label: "切换小地图",
+        shortcut: "",
+        category: "视图",
+    },
+    CommandMeta {
+        id: CommandId::ToggleReducedMotion,
+        label: "切换减少动态效果",
+        shortcut: "",
+        category: "首选项",
     },
     CommandMeta {
         id: CommandId::ShowExplorer,
@@ -176,7 +267,7 @@ pub const COMMANDS: &[CommandMeta] = &[
     },
     CommandMeta {
         id: CommandId::ToggleTheme,
-        label: "切换深浅主题",
+        label: "切换深浅主题（墨灰雾蓝 / 现代浅色）",
         shortcut: "深/浅色",
         category: "首选项",
     },

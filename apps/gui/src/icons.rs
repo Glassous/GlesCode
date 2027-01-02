@@ -69,6 +69,9 @@ pub enum GlesIcon {
     Copy,
     Eye,
     EyeOff,
+    GutterAdded,
+    GutterModified,
+    GutterDeleted,
 }
 
 impl GlesIcon {
@@ -135,6 +138,9 @@ impl GlesIcon {
             Self::Copy => "icons/copy.svg",
             Self::Eye => "icons/eye.svg",
             Self::EyeOff => "icons/eye-off.svg",
+            Self::GutterAdded => "icons/gutter-added.svg",
+            Self::GutterModified => "icons/gutter-modified.svg",
+            Self::GutterDeleted => "icons/gutter-deleted.svg",
         }
     }
 }
@@ -247,6 +253,9 @@ fn lookup_icon(path: &str) -> Option<&'static [u8]> {
         "icons/copy.svg" => Some(icon_bytes!("copy.svg")),
         "icons/eye.svg" => Some(icon_bytes!("eye.svg")),
         "icons/eye-off.svg" => Some(icon_bytes!("eye-off.svg")),
+        "icons/gutter-added.svg" => Some(icon_bytes!("gutter-added.svg")),
+        "icons/gutter-modified.svg" => Some(icon_bytes!("gutter-modified.svg")),
+        "icons/gutter-deleted.svg" => Some(icon_bytes!("gutter-deleted.svg")),
         "logo.svg" => Some(include_bytes!("../assets/logo.svg")),
         _ => None,
     }
@@ -324,6 +333,9 @@ impl AssetSource for GlesAssetSource {
                 "icons/copy.svg",
                 "icons/eye.svg",
                 "icons/eye-off.svg",
+                "icons/gutter-added.svg",
+                "icons/gutter-modified.svg",
+                "icons/gutter-deleted.svg",
             ]
             .into_iter()
             .map(SharedString::from)
@@ -358,5 +370,24 @@ mod tests {
             );
             assert!(std::str::from_utf8(&bytes).is_ok(), "icon {path} invalid utf8");
         }
+        let logo = src.load("logo.svg").unwrap().expect("missing logo.svg");
+        assert!(logo.starts_with(b"<svg"));
+    }
+
+    #[test]
+    fn windows_ico_has_seven_standard_sizes() {
+        let bytes = include_bytes!("../assets/icon.ico");
+        assert!(bytes.len() > 6 + 7 * 16);
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]);
+        assert_eq!(count, 7, "icon.ico must embed 7 sizes (16..256)");
+        let mut sizes = Vec::new();
+        for i in 0..count as usize {
+            let off = 6 + i * 16;
+            let w = if bytes[off] == 0 { 256 } else { bytes[off] as u16 };
+            let h = if bytes[off + 1] == 0 { 256 } else { bytes[off + 1] as u16 };
+            assert_eq!(w, h);
+            sizes.push(w);
+        }
+        assert_eq!(sizes, vec![16, 24, 32, 48, 64, 128, 256]);
     }
 }

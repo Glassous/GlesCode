@@ -7,6 +7,7 @@ use crate::icons::{GlesIcon, gles_icon};
 use crate::theme::{to_hsla, to_hsla_alpha};
 
 /// 在 GPUI 中渲染高精度并排（Side-by-Side）与内联（Inline）代码 Diff 视图。
+/// 语义颜色与编辑器行号旁 Git 标记保持一致：蓝色加号 `+` 表示新增、淡紫竖线 `|` 表示修改、珊瑚红减号 `-` 表示删除。
 pub fn render_diff_view(
     diff: &FileDiff,
     side_by_side: bool,
@@ -20,8 +21,10 @@ pub fn render_diff_view(
     let text = to_hsla(palette.text);
     let muted = to_hsla(palette.text_muted);
     let add_fg = to_hsla(palette.added);
+    let mod_fg = to_hsla(palette.modified);
     let del_fg = to_hsla(palette.deleted);
     let add_bg = to_hsla_alpha(palette.added, if palette.is_dark { 0.14 } else { 0.12 });
+    let mod_bg = to_hsla_alpha(palette.modified, if palette.is_dark { 0.14 } else { 0.11 });
     let del_bg = to_hsla_alpha(palette.deleted, if palette.is_dark { 0.15 } else { 0.12 });
     let font = font_family.to_string();
 
@@ -74,12 +77,13 @@ pub fn render_diff_view(
             .font_family(font)
             .text_size(px(font_size))
             .children(diff.rows.iter().map(|row| {
-                let (left_bg, right_bg, left_mark, right_mark) = match row.kind {
-                    DiffKind::Equal => (bg, bg, " ", " "),
-                    DiffKind::Delete => (del_bg, rail, "-", " "),
-                    DiffKind::Insert => (rail, add_bg, " ", "+"),
-                    DiffKind::Replace => (del_bg, add_bg, "-", "+"),
-                };
+                let (left_bg, right_bg, left_color, right_color, left_mark, right_mark) =
+                    match row.kind {
+                        DiffKind::Equal => (bg, bg, muted, muted, " ", " "),
+                        DiffKind::Delete => (del_bg, rail, del_fg, muted, "-", " "),
+                        DiffKind::Insert => (rail, add_bg, muted, add_fg, " ", "+"),
+                        DiffKind::Replace => (del_bg, mod_bg, del_fg, mod_fg, "-", "|"),
+                    };
                 div()
                     .w_full()
                     .flex()
@@ -102,7 +106,13 @@ pub fn render_diff_view(
                                     .text_color(muted)
                                     .child(row.old_line.map(|n| n.to_string()).unwrap_or_default()),
                             )
-                            .child(div().w(px(12.0)).text_color(del_fg).child(left_mark))
+                            .child(
+                                div()
+                                    .w(px(12.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(left_color)
+                                    .child(left_mark),
+                            )
                             .child(div().flex_1().text_color(text).child(row.old_text.clone())),
                     )
                     .child(
@@ -120,7 +130,13 @@ pub fn render_diff_view(
                                     .text_color(muted)
                                     .child(row.new_line.map(|n| n.to_string()).unwrap_or_default()),
                             )
-                            .child(div().w(px(12.0)).text_color(add_fg).child(right_mark))
+                            .child(
+                                div()
+                                    .w(px(12.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(right_color)
+                                    .child(right_mark),
+                            )
                             .child(div().flex_1().text_color(text).child(row.new_text.clone())),
                     )
             }))
@@ -139,7 +155,7 @@ pub fn render_diff_view(
                 }
                 DiffKind::Replace => {
                     inline_rows.push((del_bg, del_fg, "-", row.old_line, None, row.old_text.clone()));
-                    inline_rows.push((add_bg, add_fg, "+", None, row.new_line, row.new_text.clone()));
+                    inline_rows.push((mod_bg, mod_fg, "|", None, row.new_line, row.new_text.clone()));
                 }
             }
         }
@@ -174,7 +190,13 @@ pub fn render_diff_view(
                                     .text_color(muted)
                                     .child(new_l.map(|n| n.to_string()).unwrap_or_default()),
                             )
-                            .child(div().w(px(12.0)).text_color(mark_color).child(mark))
+                            .child(
+                                div()
+                                    .w(px(12.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(mark_color)
+                                    .child(mark),
+                            )
                             .child(div().flex_1().text_color(text).child(content))
                     }),
             )

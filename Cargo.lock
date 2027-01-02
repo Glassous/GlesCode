@@ -1966,6 +1966,7 @@ name = "gles-editor"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "lsp-types",
  "parking_lot 0.13.0",
  "regex",
  "ropey 1.6.1",
@@ -2053,8 +2054,10 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "lsp-types",
  "parking_lot 0.13.0",
  "raw-window-handle",
+ "regex",
  "serde",
  "serde_json",
  "windows 0.62.2",

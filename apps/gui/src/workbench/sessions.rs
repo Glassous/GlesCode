@@ -1,12 +1,5 @@
 use super::*;
-use gpui::AnimationExt;
 use serde::{Deserialize, Serialize};
-
-#[derive(Clone)]
-pub(super) enum Exit {
-    Close,
-    Switch(PathBuf),
-}
 
 #[derive(Serialize, Deserialize)]
 enum Tab {
@@ -51,7 +44,7 @@ impl GlesWorkbench {
         let mut tabs = vec![];
         for (index, tab) in self.tabs.iter().enumerate() {
             let saved = match &tab.kind {
-                OpenTabKind::Code { doc, editor } => {
+                OpenTabKind::Code { doc, editor, .. } => {
                     let Some(path) = doc.path.clone() else {
                         continue;
                     };
@@ -106,20 +99,6 @@ impl GlesWorkbench {
         fs::write(&tmp, serde_json::to_vec(&all)?)?;
         fs::rename(tmp, self.data_dir.join("sessions.json"))?;
         Ok(())
-    }
-
-    pub(super) fn can_leave(&mut self, action: Exit, cx: &mut Context<Self>) -> bool {
-        if self.tabs.iter().any(OpenTab::is_dirty) {
-            self.pending_exit = Some(action);
-            cx.notify();
-            return false;
-        }
-        if let Err(e) = self.persist(cx) {
-            self.status_toast = Some(format!("保存工作区失败：{e}"));
-            cx.notify();
-            return false;
-        }
-        true
     }
 
     pub(super) fn restore_session(
@@ -301,128 +280,53 @@ impl GlesWorkbench {
     }
     pub(super) fn workspace_popup(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = &self.palette;
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.workspace_menu = false;
-                    cx.notify();
-                }),
-            )
-            .child(
                 div()
+                    .id("workspace-popup-backdrop")
                     .absolute()
-                    .top(px(37.))
-                    .left(px(92.))
-                    .w(px(375.))
-                    .p_2()
-                    .rounded_lg()
-                    .shadow_lg()
-                    .bg(to_hsla(p.rail))
-                    .border_1()
-                    .border_color(to_hsla(p.line))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
+                    .inset_0()
+                    .when(self.workspace_menu_motion.is_interactive(), |d| {
+                        d.occlude().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.close_workspace_menu(window, cx);
+                            }),
+                        )
+                    })
+                    .child({
+                        let (opacity, offset_y) =
+                            self.workspace_menu_motion.sample(self.is_reduced_motion());
                         div()
-                            .id("open-local")
+                            .absolute()
+                            .top(px(37.0 + offset_y))
+                            .left(px(92.0))
+                            .w(px(375.0))
                             .p_2()
-                            .text_sm()
-                            .cursor_pointer()
-                            .text_color(to_hsla(p.accent))
-                            .child("打开本地文件夹…")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.workspace_menu = false;
-                                this.execute_command(CommandId::OpenFolder, window, cx);
-                            })),
-                    )
-                    .child(self.recent_projects(false, cx))
-                    .with_animation(
-                        "workspace-enter",
-                        gpui::Animation::new(std::time::Duration::from_millis(140)),
-                        |d, t| d.top(px(30. + 7. * t)).opacity(t),
-                    ),
-            )
-    }
-    pub(super) fn exit_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let p = &self.palette;
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(to_hsla_alpha(p.paper, 0.76))
-            .flex()
-            .justify_center()
-            .items_center()
-            .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(to_hsla(p.rail))
-                    .shadow_lg()
-                    .text_sm()
-                    .child("有未保存的文件，是否保存全部修改？")
-                    .child(
-                        div().mt_3().flex().gap_2().children(
-                            ["全部保存", "放弃修改", "取消"]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, label)| {
-                                    div()
-                                        .id(("leave", i))
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(to_hsla(p.surface_hover))
-                                        .cursor_pointer()
-                                        .child(label)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let Some(action) = this.pending_exit.take() else {
-                                                return;
-                                            };
-                                            cx.notify();
-                                            if i == 2 {
-                                                return;
-                                            }
-                                            if i == 0 {
-                                                let active = this.active_tab;
-                                                if this.workspace_root.is_none()
-                                                    && this.tabs.iter().any(|t| matches!(
-                                                        &t.kind, OpenTabKind::Code { doc, .. }
-                                                        if doc.path.is_none() && doc.is_dirty()
-                                                    ))
-                                                {
-                                                    save_without_workspace(this, Some(action), window, cx);
-                                                    return;
-                                                }
-                                                for index in 0..this.tabs.len() {
-                                                    if this.tabs[index].is_dirty() {
-                                                        this.active_tab = Some(index);
-                                                        this.save_active_file(window, cx);
-                                                        if this.tabs[index].is_dirty() {
-                                                            return;
-                                                        }
-                                                    }
-                                                }
-                                                this.active_tab = active;
-                                            }
-                                            if let Err(e) = this.persist(cx) {
-                                                this.status_toast = Some(e.to_string());
-                                                return;
-                                            }
-                                            match action {
-                                                Exit::Close => window.remove_window(),
-                                                Exit::Switch(path) => {
-                                                    this.enter_folder(path, window, cx)
-                                                }
-                                            }
-                                        }))
-                                }),
-                        ),
-                    ),
-            )
+                            .rounded_lg()
+                            .shadow_lg()
+                            .opacity(opacity)
+                            .bg(to_hsla(p.rail))
+                            .border_1()
+                            .border_color(to_hsla(p.line))
+                            .when(self.workspace_menu_motion.is_interactive(), |d| {
+                                d.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                            })
+                            .child(
+                                div()
+                                    .id("open-local")
+                                    .p_2()
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .text_color(to_hsla(p.accent))
+                                    .child("打开本地文件夹…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_workspace_menu(window, cx);
+                                        this.execute_command(CommandId::OpenFolder, window, cx);
+                                    })),
+                            )
+                            .child(self.recent_projects(false, cx))
+                    })
     }
 }
 
@@ -436,7 +340,6 @@ pub(super) fn untitled_path(folder: &Path, index: usize) -> PathBuf {
 
 pub(super) fn save_without_workspace(
     wb: &mut GlesWorkbench,
-    action: Option<Exit>,
     window: &mut Window,
     cx: &mut Context<GlesWorkbench>,
 ) {
@@ -450,33 +353,18 @@ pub(super) fn save_without_workspace(
             "保存到此目录",
             None,
             palette,
-            move |folder, window, cx| {
+            move |folder, _window, cx| {
                 let _ = weak.update(cx, |wb, cx| {
                     wb.folder_picker = None;
+                    if let Some(idx) = wb.active_tab {
+                        let target = untitled_path(&folder, idx);
+                        if let Err(e) = wb.save_tab_as_at_index(idx, &target, cx) {
+                            wb.set_error_toast(format!("保存失败：{e}"), cx);
+                        } else {
+                            wb.set_toast(format!("已保存：{}", target.display()), cx);
+                        }
+                    }
                     cx.notify();
-                    for (index, tab) in wb.tabs.iter_mut().enumerate() {
-                        if action.is_none() && wb.active_tab != Some(index)
-                            || action.is_some() && !tab.is_dirty()
-                        {
-                            continue;
-                        }
-                        if let OpenTabKind::Code { doc, .. } = &mut tab.kind {
-                            let path = doc
-                                .path
-                                .clone()
-                                .unwrap_or_else(|| untitled_path(&folder, index));
-                            if let Err(e) = doc.save_as(&path) {
-                                wb.status_toast = Some(format!("保存失败：{e}"));
-                                return;
-                            }
-                            wb.status_toast = Some(format!("已保存：{}", path.display()));
-                        }
-                    }
-                    match &action {
-                        Some(Exit::Close) => window.remove_window(),
-                        Some(Exit::Switch(path)) => wb.enter_folder(path.clone(), window, cx),
-                        None => {}
-                    }
                 });
             },
             move |_, cx| {

@@ -11,6 +11,7 @@ use gles_installer_core::{
     Options, Progress, System, default_install_dir, disk_free_bytes, has_running_processes,
     install, payload_uncompressed_size, validate_install_dir,
 };
+use glescode_gui::brand::gles_brand_badge;
 use glescode_gui::folder_picker::{FolderPickerView, PickMode};
 use glescode_gui::icons::{GlesAssetSource, GlesIcon, gles_icon};
 use glescode_gui::theme::{apply_palette_to_component_theme, to_hsla, to_hsla_alpha};
@@ -307,19 +308,7 @@ impl Render for SetupWizard {
                             .items_center()
                             .gap_2p5()
                             .mb_1()
-                            .child(
-                                div()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded(px(6.0))
-                                    .bg(accent)
-                                    .text_color(accent_text)
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child("G"),
-                            )
+                            .child(gles_brand_badge(30.0, p))
                             .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("GlesCode")),
                     )
                     .child(div().text_xs().text_color(muted).mb_6().child(format!("版本 {APP_VERSION} · 纯 Rust")))

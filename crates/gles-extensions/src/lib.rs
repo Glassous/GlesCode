@@ -278,8 +278,50 @@ pub fn parse_zed_theme_file(path: &Path) -> Result<Vec<GlesPalette>> {
         if let Some(c) = pick("border") {
             pal.line = c;
         }
-        if let Some(c) = pick("element.selected") {
+        if let Some(c) = pick("editor.active_line.background") {
+            pal.active_line = c;
+        }
+        if let Some(c) = pick("element.selected").or_else(|| pick("editor.selection.background")) {
             pal.selected = c;
+        }
+        if let Some(c) = pick("search.match_background") {
+            pal.match_bg = c;
+        }
+        if let Some(c) = pick("created") {
+            pal.added = c;
+        }
+        if let Some(c) = pick("modified") {
+            pal.modified = c;
+        }
+        if let Some(c) = pick("deleted").or_else(|| pick("error")) {
+            pal.deleted = c;
+        }
+        if let Some(syntax) = entry.style.get("syntax").and_then(|v| v.as_object()) {
+            let pick_syn = |key: &str| -> Option<Rgb> {
+                syntax
+                    .get(key)
+                    .and_then(|v| v.get("color"))
+                    .and_then(|v| v.as_str())
+                    .and_then(Rgb::from_hex_str)
+            };
+            if let Some(c) = pick_syn("keyword") {
+                pal.syntax_keyword = c;
+            }
+            if let Some(c) = pick_syn("type") {
+                pal.syntax_type = c;
+            }
+            if let Some(c) = pick_syn("function") {
+                pal.syntax_function = c;
+            }
+            if let Some(c) = pick_syn("string") {
+                pal.syntax_string = c;
+            }
+            if let Some(c) = pick_syn("number") {
+                pal.syntax_number = c;
+            }
+            if let Some(c) = pick_syn("comment") {
+                pal.syntax_comment = c;
+            }
         }
         out.push(pal);
     }

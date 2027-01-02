@@ -6,7 +6,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-pub use diff::{DiffKind, DiffRow, FileDiff, compute_diff};
+pub use diff::{DiffKind, DiffRow, FileDiff, LineChangeKind, compute_diff, compute_working_line_markers};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeKind {
@@ -509,6 +509,17 @@ pub fn commit_file_diff(repo_root: &Path, hash: &str, rel_path: &str) -> Result<
         &old_text,
         &new_text,
     ))
+}
+
+/// 读取文件在 Git HEAD（或暂存区回退）中的基准文本，供编辑器行号旁 Gutter 变更标记使用。
+pub fn read_base_file_content(repo_root: &Path, abs_path: &Path) -> Option<String> {
+    let rel = abs_path
+        .strip_prefix(repo_root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let spec_head = format!("HEAD:{rel}");
+    run_git(repo_root, &["show", &spec_head]).ok()
 }
 
 pub fn file_diff(repo_root: &Path, rel_path: &str, staged: bool) -> Result<FileDiff> {

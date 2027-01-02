@@ -8,6 +8,7 @@ use gles_core::theme::GlesPalette;
 use gles_installer_core::{
     Progress, System, UninstallOptions, schedule_self_delete, uninstall,
 };
+use glescode_gui::brand::gles_brand_badge;
 use glescode_gui::icons::{GlesAssetSource, GlesIcon, gles_icon};
 use glescode_gui::theme::{apply_palette_to_component_theme, to_hsla};
 use glescode_gui::win32_util::is_system_dark_mode;
@@ -172,20 +173,7 @@ impl Render for UninstallWizard {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        div()
-                            .w(px(34.0))
-                            .h(px(34.0))
-                            .rounded(px(7.0))
-                            .bg(accent)
-                            .text_color(accent_text)
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child("G"),
-                    )
+                    .child(gles_brand_badge(36.0, p))
                     .child(
                         div()
                             .flex()

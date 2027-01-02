@@ -1,4 +1,13 @@
+use std::collections::HashMap;
+
 use imara_diff::{Algorithm, Diff, InternedInput};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffKind {
@@ -138,5 +147,65 @@ pub fn compute_diff(
         rows,
         additions,
         deletions,
+    }
+}
+
+/// 计算当前编辑器缓冲内容相对于基线（HEAD / Index）的 0-based 行级变更标记，
+/// 供编辑器行号旁渲染蓝色加号（新增）、淡紫竖线（修改）与珊瑚红减号（删除）。
+pub fn compute_working_line_markers(
+    base_text: &str,
+    current_text: &str,
+) -> HashMap<usize, LineChangeKind> {
+    let old_norm = base_text.replace("\r\n", "\n");
+    let new_norm = current_text.replace("\r\n", "\n");
+    let input = InternedInput::new(old_norm.as_str(), new_norm.as_str());
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+
+    let new_line_count = new_norm.lines().count().max(1);
+    let mut markers = HashMap::new();
+    for hunk in diff.hunks() {
+        let before_start = hunk.before.start as usize;
+        let before_end = hunk.before.end as usize;
+        let after_start = hunk.after.start as usize;
+        let after_end = hunk.after.end as usize;
+        let del_count = before_end.saturating_sub(before_start);
+        let add_count = after_end.saturating_sub(after_start);
+
+        if del_count == 0 && add_count > 0 {
+            for row in after_start..after_end {
+                markers.insert(row, LineChangeKind::Added);
+            }
+        } else if add_count == 0 && del_count > 0 {
+            let anchor = after_start.min(new_line_count - 1);
+            markers.entry(anchor).or_insert(LineChangeKind::Deleted);
+        } else {
+            let paired = del_count.min(add_count);
+            for row in after_start..(after_start + paired) {
+                markers.insert(row, LineChangeKind::Modified);
+            }
+            for row in (after_start + paired)..after_end {
+                markers.insert(row, LineChangeKind::Added);
+            }
+        }
+    }
+    markers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_added_modified_and_deleted_line_markers() {
+        let base = "a\nb\nc\nd\n";
+        let cur = "a\nb_mod\nd\ne\n";
+        let markers = compute_working_line_markers(base, cur);
+        assert_eq!(markers.get(&1), Some(&LineChangeKind::Modified));
+        assert_eq!(markers.get(&3), Some(&LineChangeKind::Added));
+
+        let deleted_only = "a\nc\nd\n";
+        let del_markers = compute_working_line_markers(base, deleted_only);
+        assert_eq!(del_markers.get(&1), Some(&LineChangeKind::Deleted));
     }
 }

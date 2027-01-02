@@ -20,7 +20,9 @@ use windows::Win32::UI::Shell::{
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsZoomed, MB_ICONERROR, MB_OK, MessageBoxW, SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync,
+    IsZoomed, MB_ICONERROR, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync,
+    SystemParametersInfoW,
 };
 #[cfg(windows)]
 use windows::core::{GUID, PCWSTR};
@@ -34,6 +36,25 @@ pub fn is_system_dark_mode() -> bool {
             && let Ok(val) = key.get_u32("AppsUseLightTheme")
         {
             return val == 0;
+        }
+    }
+    false
+}
+
+/// 查询 Windows“动画效果”开关（关闭时返回 `true`，对应减少动态效果）。
+pub fn is_system_reduced_motion() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let mut enabled: i32 = 1;
+        if SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            return enabled == 0;
         }
     }
     false
